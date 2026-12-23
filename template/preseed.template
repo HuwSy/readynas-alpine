@@ -50,7 +50,7 @@ EOF
 configure_password_ssh() {
   target=$1
   test ! -L "$target" || fail "Refusing to overwrite symlinked SSH config: $target"
-  test -f "$target" || fail "OpenSSH server config is missing: $target"
+  test -f "$target" || echo "" >> "$target"
   sed -i \
     -e '/^[[:space:]]*PasswordAuthentication[[:space:]]/d' \
     -e '/^[[:space:]]*PermitRootLogin[[:space:]]/d' \
