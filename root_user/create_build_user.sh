@@ -13,15 +13,17 @@ if test ! -f /etc/apk/world; then
   exit 111
 fi
 
-TEST=`grep community /etc/apk/repositories`
-if [ -z ${TEST} ]; then
+TEST=$(grep community /etc/apk/repositories || :)
+if [ -z "$TEST" ]; then
   echo "The community repository must be enabled!"
   exit 111;
 fi
-if [ "${TEST:0:1}" = "#" ]; then
-  echo "Community repo present but disabled: enabling"
-  sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
-fi
+case "$TEST" in
+  \#*)
+    echo "Community repo present but disabled: enabling"
+    sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
+    ;;
+esac
 
 # =--------------------------------------------------------------------=
 # This is mostly from the "How to make a custom ISO image" wiki article.
