@@ -1,83 +1,151 @@
 #!/bin/sh
+set -e
 
-# --------------------------------------------------------
-# Check if we're on a freshly converted system
+MIGRATION_LOG=/tmp/rnx-alpine-migration.log
+MIGRATION_FAILURE_LOGGED=0
 
-if test -f /boot/.readynas_converted; then
-  # remove ReadyNAS conversion tools
-  rc-update del local boot
-  rm -f /boot/.readynas_converted
-  rm -f /root/answers
+fail() {
+  message="ERROR: $*"
+  printf '%s\n' "$message" >&2
+  if test ! -L "$MIGRATION_LOG"; then
+    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
+      >> "$MIGRATION_LOG"
+  fi
+  logger -t rnx-alpine "$message" 2>/dev/null || :
+  MIGRATION_FAILURE_LOGGED=1
+  exit 111
+}
 
-  # create users and update files
-  while read line; do
-    # get user name and id
-    UNAME=`echo ${line} | awk -F: '{ print $1 }'`
-    UID=`echo ${line} | awk -F: '{ print $3 }'`
-    UGID=`echo ${line} | awk -F: '{ print $4 }'`
-    UHOME=`echo ${line} | awk -F: '{ print $6 }'`
-    if test ${UID} -ge 98; then
-      # found someone we're interested in
-      echo "Checking user $UNAME"
-      AUSER=`grep ${UNAME} /etc/passwd`
-      if test -z "${AUSER}"; then
-        echo "User ${UNAME} doesn't exist -> creating"
-        # get group name for RN user
-        UGNAME=`grep ":${UGID}:" /rnos_bak/etc/group | awk -F: '{ print $1 }'`
-        # check whether group already exists
-        GROUP=`grep "^${UGNAME}:" /etc/group`
-        if test -z "${GROUP}"; then
-          # nope, need to create
-          echo "Group ${UGNAME} doesn't exist -> creating"
-          # check if we already have a group with gid UGID
-          GID=`grep ":${UGID}:" /etc/group`
-          if test -z "${GID}"; then
-            # nope, so just use the UGID
-            addgroup -g ${UGID} ${UGNAME}
-            # and add the user
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
-            # no need to change the group since we already created
-            # one with a matching GUID
-            find /data -user ${UID} -exec chown ${UNAME}: {} \;
-          else
-            # yup, so new group and chown
-            addgroup ${UGNAME}
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
-            find /data -group ${UGID} -exec chown :${UGNAME} {} \;
-          fi
-        else
-          # get GID of existing alpine group
-          adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
-          find /data -group ${UGID} -exec chown :${UGNAME} {} \;
-        fi
-        # group done, now for the user
-        find /data -user ${UGID} -exec chown ${UNAME}: {} \;
-        # set the password for every user we created to 'password'
-        echo "${UNAME}:password" | chpasswd
-      else
-        echo "User ${UNAME} exist ... checking id and group"
-        AGID=`echo ${AUSER} | awk -F: '{ print $4 }'`
-        # change ownership of files/dirs in /data
-        find /data -user $UID -exec chown $UNAME: {} \;
-        find /data -group $UGID -exec chown :$AGID {} \;
-      fi
+write_nftables_config() {
+  target=$1
+  test ! -L "$target" ||
+    fail "Refusing to overwrite symlinked firewall config: $target"
+  if test -e "$target" && ! test -f "$target"; then
+    fail "Firewall config path is not a regular file: $target"
+  fi
+  cat > "$target" <<'EOF'
+#!/usr/sbin/nft -f
+table inet rnx_filter {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    ip protocol icmp accept
+    meta l4proto ipv6-icmp accept
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+    tcp dport 22 accept
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+  }
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}
+EOF
+}
+
+configure_password_ssh() {
+  target=$1
+  test ! -L "$target" || fail "Refusing to overwrite symlinked SSH config: $target"
+  test -f "$target" || fail "OpenSSH server config is missing: $target"
+  sed -i \
+    -e '/^[[:space:]]*PasswordAuthentication[[:space:]]/d' \
+    -e '/^[[:space:]]*PermitRootLogin[[:space:]]/d' \
+    -e '/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]/d' \
+    "$target" ||
+    fail "Could not update SSH authentication policy in $target"
+  cat >> "$target" <<'EOF'
+PasswordAuthentication yes
+PermitRootLogin yes
+KbdInteractiveAuthentication no
+EOF
+}
+
+set_initial_passwords() {
+  printf 'root:root\nadmin:root\n' | chpasswd ||
+    fail "Could not set the initial local account passwords"
+}
+
+prepare_live_recovery_access() {
+  test ! -L "$MIGRATION_LOG" ||
+    fail "Refusing to use symlinked live migration log: $MIGRATION_LOG"
+  : > "$MIGRATION_LOG" ||
+    fail "Could not initialize live migration log"
+  chmod 600 "$MIGRATION_LOG" ||
+    fail "Could not secure live migration log"
+
+  printf 'root:root\n' | chpasswd ||
+    fail "Could not set the live installer root password"
+  configure_password_ssh /etc/ssh/sshd_config
+  ip link set eth0 up 2>/dev/null ||
+    fail "Could not bring up eth0 for recovery access"
+  if ! rc-service networking --quiet status; then
+    rc-service networking start </dev/null \
+      >> "$MIGRATION_LOG" 2>&1 ||
+      fail "Could not start DHCP networking for recovery access"
+  fi
+  rc-service sshd start </dev/null \
+    >> "$MIGRATION_LOG" 2>&1 ||
+    fail "Could not start the live recovery SSH service"
+  sshd -t \
+    >> "$MIGRATION_LOG" 2>&1 ||
+    fail "Could not validate the live SSH server configuration"
+  printf '%s\n' "Live recovery SSH enabled; root password is root" \
+    >> "$MIGRATION_LOG"
+  logger -t rnx-alpine \
+    "Live recovery SSH enabled on DHCP; root password is root" 2>/dev/null || :
+}
+
+protect_md_arrays() {
+  for check_mount in /tmp/rnx-root-check /tmp/rnx-data-check; do
+    if awk -v mountpoint="$check_mount" '$2 == mountpoint { found=1 } END { exit !found }' \
+      /proc/mounts; then
+      mount -o remount,ro "$check_mount" ||
+        echo "ERROR: could not remount $check_mount read-only" >&2
     fi
-  done < /rnos_bak/etc/passwd
+  done
+  for sys_array in /sys/block/md*; do
+    test -r "$sys_array/md/degraded" || continue
+    device="/dev/${sys_array##*/}"
+    if test "$device" = "${ROOT_DEVICE:-}" &&
+       test "${ROOT_WRITABLE:-0}" = 1; then
+      continue
+    fi
+    blockdev --setro "$device" ||
+      echo "ERROR: could not set $device read-only" >&2
+  done
+}
 
-  # fix some symlinks
-  ln -s home homes
+cleanup_conversion() {
+  status=$?
+  trap - EXIT
+  if test "$status" -ne 0 && test "$MIGRATION_FAILURE_LOGGED" = 0 &&
+     test ! -L "$MIGRATION_LOG"; then
+    message="ERROR: Migration stopped unexpectedly with status $status"
+    printf '%s\n' "$message" >&2
+    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
+      >> "$MIGRATION_LOG" || :
+    logger -t rnx-alpine "$message" 2>/dev/null || :
+  fi
+  protect_md_arrays
+  exit "$status"
+}
 
-  # finally delete ourselves
-  rm -f /etc/local.d/preseed.start
-
-  # change owner of /var/lib/rpcbind/*
-  chown -R rpc:rpc /var/lib/rpcbind/.
-
-  # and update from package repository
-  apk upgrade
-
-  exit
+# Remove the one-shot conversion hook on first boot. Account migration is
+# performed from the mounted root array; data ownership is unchanged.
+if test -f /boot/.readynas_converted; then
+  rc-update del local boot
+  rm -f /boot/.readynas_converted /etc/local.d/preseed.start
+  exit 0
 fi
+
+ROOT_WRITABLE=0
+trap cleanup_conversion EXIT
+
+prepare_live_recovery_access
 
 # =========================================================
 # 
@@ -86,157 +154,377 @@ fi
 #
 # =========================================================
 
-# --------------------------------------------------------
-# Enable community repository
-sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
+# Identify arrays by their filesystem contents, never by md device number.
 apk update
+BASE_PACKAGES="btrfs-progs ca-certificates cloud-utils-growpart coreutils \
+  cronie cronie-openrc docker docker-openrc dosfstools e2fsprogs exfatprogs \
+  gawk hdparm iptables jq lvm2 lm-sensors lm-sensors-fancontrol mdadm mdadm-openrc \
+  msmtp nftables nftables-openrc ntfs-3g nvme-cli openssh parted quota-tools \
+  shadow smartmontools util-linux"
+TARGET_PACKAGES="eudev eudev-openrc mdadm-udev udev-init-scripts \
+  udev-init-scripts-openrc"
+apk add $BASE_PACKAGES
 
-# --------------------------------------------------------
-# Add required packages
-apk add avahi btrfs-progs coreutils cups cups-filters curl dhcpcd dosfstools gawk mc mdadm nano net-snmp nfs-utils ntfs-3g proftpd rsync samba sane sane-backends shadow util-linux
-
-modprobe btrfs
-modprobe raid0
-modprobe raid1
-modprobe raid5
-modprobe vfat
-
-# -- assemble raid arrays
-mdadm --assemble --scan
-
-# -- check for BTRFS file systems
-# - Step1: get list of file systems
-BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
-
-# - Step2: split in root and data volumes
-#   ROOTFS is the mount for the old ReadyNAS OS (/root/rnos_bak)
-#   DATAFS is a list for mounted data volumes under /
-ROOTFS=
-DATAFS=
-for FS in ${BTRFSFS}; do
-  if test ! -z `echo ${FS} | grep root`; then
-    ROOTFS=${FS}
-  else
-    DATAFS="${DATAFS}${FS} "
+for module in btrfs raid0 raid1 raid10 raid456 vfat; do
+  modprobe "$module" || fail "Required kernel module unavailable: $module"
+done
+for module in ahci usb-storage uas nvme nct6775 it87; do
+  if ! modprobe "$module"; then
+    echo "WARNING: optional hardware module unavailable: $module" >&2
   fi
 done
 
-if test -z "${ROOTFS}"; then
-  echo "No ReadyNAS OS root partition foubnd -> aborting!!"
-  exit 111
-fi
-
-if test -z "${DATAFS}"; then
-  echo "No data volumes found -> you sure this is a ReadyNAS?"
-  exit 111
-fi
-
-# !!!
-# If we have more than one data partition, on which one do we place the
-# OS stuff? For now we just use the first one we find that has a '.apps'
-# subvolume and thus has to be the first one created when installing the
-# ReadyNAS for the first time.
-# !!!
-OSVOL=
-APPVOL=
-ADDMNT=
-
-# create temporary mount dir for our checks
-mkdir -p /tmp_btrfs
-for DS in ${DATAFS}; do
-  # - get the BTRFS subvolumes
-  mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep \.apps`
-  # if we have a .apps subvol, this will be our OSVOL
-  if test ! -z "${TSTVOL}"; then
-    # remember the OS volume
-    OSVOL=${DS}
-    APPVOL=${DS}
-    # mount it to /mnt for setup-disks
-    mount LABEL=${DS} /mnt
-  else
-    # collect the non-OS volumes here
-    ADDMNT="${ADDMNT}${DS}"
+ROOT_DEVICE=
+DATA_DEVICE=
+mdadm --assemble --readonly --scan ||
+  fail "Could not assemble the existing md arrays read-only"
+test ! -d /sys/firmware/efi ||
+  fail "This migration supports the ReadyNAS legacy BIOS boot path only"
+MD_ARRAYS=/tmp/rnx-md-arrays
+: > "$MD_ARRAYS"
+for sys_array in /sys/block/md*; do
+  test -r "$sys_array/md/degraded" || continue
+  device="/dev/${sys_array##*/}"
+  test -b "$device" || fail "Expected ReadyNAS array is missing: $device"
+  if mount | grep -q "^${device} "; then
+    fail "$device is already mounted; refusing to continue"
   fi
-  umount /tmp_btrfs
+  degraded=$(cat "/sys/block/${device##*/}/md/degraded") ||
+    fail "Cannot read RAID health for $device"
+  test "$degraded" = 0 || fail "$device is degraded; refusing to install"
+  sync_action=$(cat "/sys/block/${device##*/}/md/sync_action") ||
+    fail "Cannot read RAID sync state for $device"
+  test "$sync_action" = idle ||
+    fail "$device is busy syncing/checking; refusing to install"
+  blockdev --setro "$device" ||
+    fail "Cannot protect $device from writes during preflight"
+  printf '%s\n' "$device" >> "$MD_ARRAYS"
 done
-rm -rf /tmp_btrfs
+for device in $(cat "$MD_ARRAYS"); do
+  test "$(blkid -s TYPE -o value "$device")" = btrfs || continue
+  IDENTIFY_CHECK="/tmp/rnx-identify-${device##*/}"
+  mkdir -p "$IDENTIFY_CHECK"
+  mount -t btrfs -o ro,nologreplay,subvolid=5 "$device" "$IDENTIFY_CHECK" ||
+    fail "$device failed its read-only Btrfs identification mount"
 
-# by now we should have an OS volume
-if test -z "${OSVOL}"; then
-  echo "Unable to find suitable volume for OS -> aborting"
-  exit 111
+  if test -r "$IDENTIFY_CHECK/etc/passwd" -a \
+     -r "$IDENTIFY_CHECK/etc/group" -a \
+     -r "$IDENTIFY_CHECK/etc/shadow" -a \
+     -r "$IDENTIFY_CHECK/etc/fstab" -a \
+     -r "$IDENTIFY_CHECK/etc/hostname"; then
+    test -z "$ROOT_DEVICE" ||
+      fail "More than one array looks like the existing OS root"
+    ROOT_DEVICE=$device
+  fi
+  if test -d "$IDENTIFY_CHECK/.apps" -a \
+     -d "$IDENTIFY_CHECK/home"; then
+    test -z "$DATA_DEVICE" ||
+      fail "More than one array contains the expected data layout"
+    DATA_DEVICE=$device
+  fi
+
+  umount "$IDENTIFY_CHECK" ||
+    fail "Could not release identification mount for $device"
+  rmdir "$IDENTIFY_CHECK"
+done
+test -n "$ROOT_DEVICE" ||
+  fail "Could not identify the old OS root array by its account files"
+test -n "$DATA_DEVICE" ||
+  fail "Could not identify the data array by its .apps and home directories"
+test "$ROOT_DEVICE" != "$DATA_DEVICE" ||
+  fail "The OS root and data layouts unexpectedly identify the same array"
+ROOT_FS_UUID=$(blkid -s UUID -o value "$ROOT_DEVICE") ||
+  fail "Cannot read the identified root filesystem UUID"
+ROOT_FS_LABEL=$(blkid -s LABEL -o value "$ROOT_DEVICE" 2>/dev/null || :)
+test -n "$ROOT_FS_UUID" ||
+  fail "The identified root filesystem has no UUID"
+
+ROOT_CHECK=/tmp/rnx-root-check
+DATA_CHECK=/tmp/rnx-data-check
+mkdir -p "$ROOT_CHECK" "$DATA_CHECK"
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$ROOT_DEVICE" "$ROOT_CHECK" ||
+  fail "The identified root failed its read-only Btrfs mount test"
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATA_DEVICE" "$DATA_CHECK" ||
+  fail "The identified data array failed its read-only Btrfs mount test"
+test -r "$ROOT_CHECK/etc/passwd" -a -r "$ROOT_CHECK/etc/group" ||
+  fail "The identified root does not contain readable system account files"
+test -r "$ROOT_CHECK/etc/shadow" ||
+  fail "The identified root does not contain readable password hashes"
+test -d "$DATA_CHECK/.apps" -a -d "$DATA_CHECK/home" ||
+  fail "The identified data array is missing .apps or home"
+btrfs subvolume list "$DATA_CHECK" >/tmp/rnx-subvolumes ||
+  fail "Cannot enumerate data-array subvolumes"
+ROOT_FSTAB_MATCHES=0
+ROOT_FSTAB_ENTRIES=0
+while read -r source mountpoint fstype options dump pass remainder; do
+  case "$source" in ''|\#*) continue ;; esac
+  test "$mountpoint" = / || continue
+  ROOT_FSTAB_ENTRIES=$((ROOT_FSTAB_ENTRIES + 1))
+  source_matches=0
+  case "$source" in
+    "$ROOT_DEVICE") source_matches=1 ;;
+    "UUID=$ROOT_FS_UUID") source_matches=1 ;;
+    "LABEL=$ROOT_FS_LABEL")
+      test -n "$ROOT_FS_LABEL" && source_matches=1
+      ;;
+    /dev/*)
+      source_real=$(readlink -f "$source" 2>/dev/null || :)
+      test "$source_real" = "$ROOT_DEVICE" && source_matches=1
+      ;;
+  esac
+  test "$source_matches" = 1 || continue
+  test "$fstype" = auto -o "$fstype" = btrfs ||
+    fail "The identified root fstab entry is not Btrfs"
+  ROOT_FSTAB_MATCHES=$((ROOT_FSTAB_MATCHES + 1))
+done < "$ROOT_CHECK/etc/fstab"
+test "$ROOT_FSTAB_ENTRIES" -le 1 ||
+  fail "The identified OS root has more than one / mapping in its fstab"
+if test "$ROOT_FSTAB_ENTRIES" = 1; then
+  test "$ROOT_FSTAB_MATCHES" = 1 ||
+    fail "The fstab / entry identifies a different filesystem than the detected OS root"
 fi
 
-# and it should be mounted
-TSTMNT=`mount | grep /mnt`
-if test -z "$TSTMNT"; then
-  echo "No root volume mounted -> can't continue :-("
-  exit 111
+# All source-state inspection is against the mounted md root, never the USB
+# installer root. Alpine uses OpenRC runlevel links; ReadyNAS uses systemd
+# wants/requires links.
+if test -f "$ROOT_CHECK/etc/alpine-release" &&
+   test -f "$ROOT_CHECK/etc/apk/world"; then
+  SOURCE_OS=alpine
+else
+  SOURCE_OS=readynas
 fi
 
-# mount app volume
-if test ! -d /mnt/apps; then
-  mkdir /mnt/apps
-fi
-mount LABEL=${OSVOL} -o subvol=.apps /mnt/apps
+old_systemd_unit_enabled() {
+  unit=$1
+  unit_dir="$ROOT_CHECK/etc/systemd/system"
+  test -d "$unit_dir" || return 1
+  find "$unit_dir" -type l -name "$unit" -print 2>/dev/null |
+    grep -Eq '/[^/]+\.(wants|requires)/[^/]+$'
+}
 
-# mount additional volumes if any
-if test ! -z "${ADDMNT}"; then
-  for ADD in ${ADDMNT}; do
-    SUBPATH=`echo ${ADD} | awk -F: '{ print $2}'`
-    mkdir -p /mnt/${SUBPATH}
-    mount LABEL=${ADD} /mnt/${SUBPATH}
+old_openrc_service_enabled() {
+  service=$1
+  runlevels="$ROOT_CHECK/etc/runlevels"
+  test -d "$runlevels" || return 1
+  find "$runlevels" -type l -name "$service" -print -quit 2>/dev/null |
+    grep -q .
+}
+
+old_service_enabled() {
+  if test "$SOURCE_OS" = alpine; then
+    for service in "$@"; do
+      if old_openrc_service_enabled "$service"; then return 0; fi
+    done
+  else
+    for unit in "$@"; do
+      if old_systemd_unit_enabled "$unit"; then return 0; fi
+    done
+  fi
+  return 1
+}
+
+set --
+OPTIONAL_SERVICES=
+HAS_AVAHI=0
+HAS_SNMP=0
+HAS_PROFTPD=0
+HAS_RSYNC=0
+HAS_SAMBA=0
+HAS_NUT=0
+if old_service_enabled avahi avahi-daemon avahi-daemon.service \
+  dbus-org.freedesktop.Avahi.service; then
+  set -- "$@" avahi avahi-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES avahi"
+  HAS_AVAHI=1
+fi
+if old_service_enabled snmpd snmpd.service; then
+  set -- "$@" net-snmp net-snmp-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES snmp"
+  HAS_SNMP=1
+fi
+if old_service_enabled proftpd proftpd.service; then
+  set -- "$@" proftpd proftpd-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES proftpd"
+  HAS_PROFTPD=1
+fi
+if old_service_enabled rsync rsyncd rsync.service rsyncd.service; then
+  set -- "$@" rsync rsync-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES rsync"
+  HAS_RSYNC=1
+fi
+if old_service_enabled samba smbd nmbd smbd.service nmbd.service \
+  samba.service samba-ad-dc.service; then
+  set -- "$@" samba-server samba-server-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES samba"
+  HAS_SAMBA=1
+fi
+if old_service_enabled nut-upsd nut-upsmon nut-powerfail \
+  nut-server.service nut-monitor.service nut-client.service; then
+  set -- "$@" nut nut-openrc
+  OPTIONAL_SERVICES="$OPTIONAL_SERVICES nut"
+  HAS_NUT=1
+fi
+apk add --simulate $BASE_PACKAGES $TARGET_PACKAGES "$@" ||
+  fail "Required or previously enabled service packages are unavailable:$OPTIONAL_SERVICES"
+
+# Preserve additional filesystems only when the old root fstab provides an
+# unambiguous mount mapping. Swap arrays are identified by their signatures and
+# need no old fstab entry.
+EXTRA_FSTAB=/tmp/rnx-extra-fstab
+: > "$EXTRA_FSTAB"
+SWAP_FOUND=0
+for sys_array in /sys/block/md*; do
+  test -r "$sys_array/md/degraded" || continue
+  ARRAY_NAME=${sys_array##*/}
+  ARRAY_DEVICE="/dev/$ARRAY_NAME"
+  case "$ARRAY_DEVICE" in "$ROOT_DEVICE"|"$DATA_DEVICE") continue ;; esac
+
+  ARRAY_FS=$(blkid -s TYPE -o value "$ARRAY_DEVICE") ||
+    fail "Cannot identify filesystem on $ARRAY_DEVICE"
+  ARRAY_UUID=$(blkid -s UUID -o value "$ARRAY_DEVICE") ||
+    fail "Cannot read filesystem UUID for $ARRAY_DEVICE"
+  test -n "$ARRAY_FS" -a -n "$ARRAY_UUID" ||
+    fail "$ARRAY_DEVICE has no identifiable filesystem UUID"
+  if test "$ARRAY_FS" = swap; then
+    printf 'UUID=%s none swap sw 0 0\n' "$ARRAY_UUID" >> "$EXTRA_FSTAB"
+    SWAP_FOUND=1
+    continue
+  fi
+  ARRAY_LABEL=$(blkid -s LABEL -o value "$ARRAY_DEVICE" 2>/dev/null || :)
+  ARRAY_FSTAB_MATCHES=$(awk -v device="$ARRAY_DEVICE" \
+    -v uuid="$ARRAY_UUID" -v label="$ARRAY_LABEL" '
+      /^[[:space:]]*#/ || NF < 3 { next }
+      $1 == device ||
+      (uuid != "" && $1 == "UUID=" uuid) ||
+      (label != "" && $1 == "LABEL=" label) { print }
+    ' "$ROOT_CHECK/etc/fstab")
+  test -n "$ARRAY_FSTAB_MATCHES" ||
+    fail "$ARRAY_DEVICE has no explicit mapping in the old root /etc/fstab"
+
+  case "$ARRAY_FS" in
+    btrfs) CHECK_OPTIONS=ro,nologreplay,subvolid=5 ;;
+    ext2|ext3|ext4) CHECK_OPTIONS=ro,noload ;;
+    xfs) CHECK_OPTIONS=ro,norecovery ;;
+    vfat|fat|msdos) CHECK_OPTIONS=ro ;;
+    *) fail "Cannot safely preflight filesystem $ARRAY_FS on $ARRAY_DEVICE" ;;
+  esac
+
+  ARRAY_CHECK="/tmp/rnx-check-$ARRAY_NAME"
+  mkdir -p "$ARRAY_CHECK"
+  mount -t "$ARRAY_FS" -o "$CHECK_OPTIONS" "$ARRAY_DEVICE" "$ARRAY_CHECK" ||
+    fail "$ARRAY_DEVICE failed its read-only filesystem test"
+  umount "$ARRAY_CHECK" ||
+    fail "Could not release the read-only test mount for $ARRAY_DEVICE"
+  rmdir "$ARRAY_CHECK"
+
+  match_count=$(printf '%s\n' "$ARRAY_FSTAB_MATCHES" | awk 'NF { n++ } END { print n+0 }')
+  test "$match_count" -gt 0 ||
+    fail "$ARRAY_DEVICE has no usable fstab entries"
+  while read -r source mountpoint fstype options dump pass remainder; do
+    test -n "$source" || continue
+    test -n "$mountpoint" -a -n "$fstype" -a -n "$options" ||
+      fail "Malformed fstab mapping for $ARRAY_DEVICE"
+    test -n "$dump" || dump=0
+    test -n "$pass" || pass=0
+    test "$fstype" = auto -o "$fstype" = "$ARRAY_FS" ||
+      fail "Fstab type $fstype does not match $ARRAY_FS on $ARRAY_DEVICE"
+    case "$mountpoint" in
+      /*) ;;
+      *) fail "Invalid mountpoint for $ARRAY_DEVICE: $mountpoint" ;;
+    esac
+    case "$mountpoint" in
+      /|/boot|/boot/*|/data|/apps|/home|/root|/root/*|/etc|/etc/*|\
+      /usr|/usr/*|/var|/var/*|/tmp|/tmp/*|/run|/run/*|\
+      /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/lib|/lib/*|\
+      /bin|/bin/*|/sbin|/sbin/*)
+        fail "Refusing extra-array mount over a system path: $mountpoint"
+        ;;
+    esac
+    case "$mountpoint" in *..*|*\\*|*' '*)
+      fail "Unsafe or unsupported fstab mountpoint: $mountpoint"
+      ;;
+    esac
+    if awk -v path="$mountpoint" '$2 == path { found=1 } END { exit !found }' \
+      "$EXTRA_FSTAB"; then
+      fail "More than one extra array maps to $mountpoint"
+    fi
+    case "$mountpoint" in
+      /data/*)
+        test -d "$DATA_CHECK/${mountpoint#/data/}" ||
+          fail "Extra-array mountpoint is absent from the data array: $mountpoint"
+        ;;
+    esac
+    printf 'UUID=%s %s %s %s %s %s\n' "$ARRAY_UUID" "$mountpoint" \
+      "$ARRAY_FS" "$options" "$dump" "$pass" >> "$EXTRA_FSTAB"
+  done <<EOF
+$ARRAY_FSTAB_MATCHES
+EOF
+done
+
+BACKUP_DIR="$DATA_CHECK/.rnx-alpine-backup"
+if test -L "$BACKUP_DIR"; then
+  fail "Data backup path is a symlink; refusing to write outside the data volume"
+fi
+if test -e "$BACKUP_DIR"; then
+  test -d "$BACKUP_DIR" ||
+    fail "Data backup path exists but is not a directory"
+  test ! -L "$BACKUP_DIR/.owner" ||
+    fail "Data backup ownership marker is a symlink"
+  grep -qx 'managed-by=rnx-alpine' "$BACKUP_DIR/.owner" 2>/dev/null ||
+    fail "Data backup path exists but is not marked as managed"
+  for backup_file in settings.tar.gz boot.tar.gz readynas.mbr; do
+    if test -L "$BACKUP_DIR/$backup_file" ||
+       { test -e "$BACKUP_DIR/$backup_file" &&
+         ! test -f "$BACKUP_DIR/$backup_file"; }; then
+      fail "Unexpected non-regular file in data backup path: $backup_file"
+    fi
   done
+  if test -L "$BACKUP_DIR/services" ||
+     { test -e "$BACKUP_DIR/services" &&
+       ! test -d "$BACKUP_DIR/services"; }; then
+    fail "Unexpected services backup path type"
+  fi
 fi
 
-# mount backup of old ReadyNAS OS
-mkdir -p /mnt/rnos_bak
-mount LABEL=${ROOTFS} /mnt/rnos_bak
+# Only migrate regular users with /home paths. Fail before formatting if a
+# source identity would collide with a different installer account.
+while IFS=: read -r user _ uid gid _ home _; do
+  case "$uid" in ''|*[!0-9]*) continue ;; esac
+  test "$uid" -ge 1000 || continue
+  case "$home" in /home/*) ;; *) continue ;; esac
+  case "$home" in *..*) fail "Invalid account home: $home" ;; esac
+  old_uid=$(awk -F: -v name="$user" '$1 == name {print $3 ":" $4}' /etc/passwd)
+  old_name=$(awk -F: -v id="$uid" '$3 == id {print $1}' /etc/passwd)
+  if test -n "$old_uid$old_name"; then
+    test "$old_uid" = "$uid:$gid" ||
+      fail "Account $user (UID $uid) conflicts with the installer environment"
+  fi
+done < "$ROOT_CHECK/etc/passwd"
 
-echo "root:${ROOTFS}"
-echo "os:  ${OSVOL}"
-echo "app: ${APPVOL}"
-echo "oth: ${ADDMNT}"
+MEHOST=$(sed -n '1p' "$ROOT_CHECK/etc/hostname" 2>/dev/null |
+  tr -cd 'A-Za-z0-9.-' | cut -c1-63)
+test -n "$MEHOST" || MEHOST=readynas
+cat > /root/answers <<EOF
+KEYMAPOPTS="%KEYMAP% %KEYMAP%"
+HOSTNAMEOPTS="-n $MEHOST"
+INTERFACESOPTS="auto lo
+iface lo inet loopback
 
-# -- find the original ReadyNAS USB boot drive
-USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
-if test -z "${USBDISK}"; then
-  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
-  exit 111
-fi
+auto eth0
+iface eth0 inet dhcp
 
-# mount the boot disk so we can use it
-mkdir -p /mnt/boot
-mount /dev/${USBDISK}1 /mnt/boot
-
-# create a backup in /mnt/rnos_bak/boot
-mkdir -p /mnt/rnos_bak/boot
-tar cf - . -C /mnt/boot | tar -C /mnt/rnos_bak/boot -xf -
-cd - 2>&1 /dev/null
-# make a backup copy of the original MBR
-dd if=/dev/${USBDISK} of=/mnt/rnos_bak/boot/readynas.mbr bs=446 count=1
-
-# delete old stuff to make some room otherwise we may run into
-# problems on ReadyNAS systems with only 128 MB of boot storage
-rm -f /mnt/boot/*
-
-# override system configs of alpine here
-mkdir -p /etc/frontview
-SVCS="proftpd rsync samba"
-for SVC in ${SVCS}; do
-  tar cf - ${SVC} -C /mnt/rnos_bak/etc/frontview | tar -C /etc/frontview -xf -
-done
-# use ReadyNAS configs for our Services
-SVCS="proftpd samba snmp"
-for SVC in ${SVCS}; do
-  tar cf - ${SVC} -C /mnt/rnos_bak/etc | tar -C /etc -xf -
-done
-# Rsync only has a config file
-tar cf - /mnt/rnos_bak/etc/rsyncd.conf | tar -C /etc -xf -
-# and don't forget the NFS exports
-# !!! PROBABLY NEEDS TWEAKING !!!
-tar cf - /mnt/rnos_bak/etc/exports | tar -C /etc -xf -
+auto eth1
+iface eth1 inet dhcp
+"
+TIMEZONEOPTS="-z UTC"
+PROXYOPTS=none
+APKREPOSOPTS="-c -1"
+SSHDOPTS="-c openssh"
+USEROPTS="-a -g audio,video,netdev admin"
+NTPOPTS="-c chrony"
+DISKOPTS="-z --please-dont-do-anything"
+EOF
+sed 's/^DISKOPTS=.*/DISKOPTS=none/' /root/answers > /root/answers.setup
 
 # =========================================================
 # 
@@ -246,92 +534,340 @@ tar cf - /mnt/rnos_bak/etc/exports | tar -C /etc -xf -
 #
 # =========================================================
 
-# --------------------------------------------------------
-# let's do the easy stuff first
-MEHOST=`cat /mnt/rnos_bak/etc/hostname`
-MEDOMAIN=`cat /mnt/rnos_bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
-if test -z "${MEDOMAIN}"; then
-  MEDOMAIN="localhost.localnet"
-fi
-MEDNSSRV=`cat /mnt/rnos_bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
-if test -z "${MEDNSSRV}"; then
-  MEDNSSRV="9.9.9.9"
-fi
-METIMEZONE=`cat /mnt/rnos_bak/etc/timezone`
-if test -z "${METIMEZONE}"; then
-  METIMEZONE="UTC"
-fi
+# Configure only the live installer. The recorded answer file keeps the
+# requested sentinel; setup-alpine receives DISKOPTS=none so it cannot target
+# either assembled array.
+# -e suppresses the interactive root-password prompt. The local installer then
+# receives the deliberately fixed first-install credentials below.
+setup-alpine -e -f /root/answers.setup </dev/null ||
+  fail "Alpine configuration failed; the internal root array has not been formatted"
+set_initial_passwords
+rm -f /root/answers.setup
 
-# --------------------------------------------------------
-# now for detecting the network interfaces
-MEIFACEDFLT="auto lo
-iface lo inet loopback
-
-"
-for IFACE in eth0 eth1; do
-    MEIFACEDFLT="${MEIFACEDFLT}
-auto ${IFACE}
-iface ${IFACE} inet dhcp
-
-"
-done
-
-# - let's see whether we have a config first
-if test ! -f /mnt/rnos_bak/etc/network/interfaces; then
-  # most likely a DHCP setup
-  INTERFACESOPTS=${MEIFACEDFLT}
-else
-  # get the original from the ReadyNAS
-  RNIFACES=`cat /mnt/rnos_bak/etc/network/interfaces`
-  if test -z "${RNIFACES}"; then
-    # if empty run with the defaults
-    INTERFACESOPTS=${MEIFACEDFLT}
-  else
-    INTERFACESOPTS="auto lo
-iface lo inet loopback
-
-"
-    # find the configured interfaces
-    RNIFS=`cat ${RNIFACES} | awk '/^iface/ { print $2 }'`
-    for RNIF in ${RNIFS}; do
-      INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
-"
-    done
-    INTERFACESOPTS="${INTERFACESOPTS}
-
-${RNIFACES}
-"
+ensure_import_group() {
+  group_name=$1
+  group_id=$2
+  case "$group_name" in *[!A-Za-z0-9._-]*|-*) fail "Unsafe group name in old root: $group_name" ;; esac
+  existing_group=$(awk -F: -v name="$group_name" '$1 == name {print $3}' /etc/group)
+  existing_gid=$(awk -F: -v id="$group_id" '$3 == id {print $1}' /etc/group)
+  if test -z "$existing_group$existing_gid"; then
+    addgroup -g "$group_id" "$group_name" ||
+      fail "Could not create group $group_name (GID $group_id)"
+  elif test "$existing_group" != "$group_id" ||
+       test "$existing_gid" != "$group_name"; then
+    fail "Group $group_name (GID $group_id) conflicts with Alpine"
   fi
+}
+
+import_source_users() {
+  while IFS=: read -r user _ uid gid _ home _; do
+    case "$uid" in ''|*[!0-9]*) continue ;; esac
+    test "$uid" -ge 1000 || continue
+    case "$user" in *[!A-Za-z0-9._-]*|-*) fail "Unsafe account name in old root: $user" ;; esac
+    case "$home" in /home/*) ;; *) continue ;; esac
+    case "$home" in *..*) fail "Invalid account home: $home" ;; esac
+
+    group_line=$(awk -F: -v id="$gid" '$3 == id {print $0}' "$ROOT_CHECK/etc/group")
+    test -n "$group_line" || fail "No primary group for imported account $user"
+    group_name=$(printf '%s\n' "$group_line" | awk -F: '{print $1}')
+    ensure_import_group "$group_name" "$gid"
+
+    existing_user=$(awk -F: -v name="$user" '$1 == name {print $3 ":" $4}' /etc/passwd)
+    existing_uid=$(awk -F: -v id="$uid" '$3 == id {print $1}' /etc/passwd)
+    if test -n "$existing_user$existing_uid"; then
+      test "$existing_user" = "$uid:$gid" ||
+        fail "Imported account $user (UID $uid) conflicts with the configured Alpine users"
+    else
+      adduser -D -u "$uid" -G "$group_name" -h "$home" -s /bin/sh "$user" ||
+        fail "Could not create imported account $user"
+      password_hash=$(awk -F: -v name="$user" '$1 == name {print $2}' "$ROOT_CHECK/etc/shadow")
+      if test -n "$password_hash"; then
+        usermod -p "$password_hash" "$user" ||
+          fail "Could not preserve the password hash for $user"
+      fi
+    fi
+
+    while IFS=: read -r extra_group _ extra_gid members; do
+      case ",$members," in *,"$user",*)
+        test "$extra_gid" = "$gid" && continue
+        ensure_import_group "$extra_group" "$extra_gid"
+        target_members=$(awk -F: -v group="$extra_group" \
+          '$1 == group {print $4}' /etc/group)
+        case ",$target_members," in *,"$user",*) ;;
+          *)
+            addgroup "$user" "$extra_group" ||
+              fail "Could not restore $user membership in $extra_group"
+            ;;
+        esac
+        ;;
+      esac
+    done < "$ROOT_CHECK/etc/group"
+  done < "$ROOT_CHECK/etc/passwd"
+}
+
+import_source_users
+
+# Defer data-array writes until setup-alpine and every account/group conflict
+# check have succeeded. These backups must be verified before root is formatted.
+BOOT_CHECK=/tmp/rnx-boot-check
+mkdir -p "$BOOT_CHECK"
+OLD_BOOT=/tmp/rnx-readyos-boot
+RECOVERY_STAGE=/tmp/rnx-readyos-recovery
+stage_readyos_fallback() {
+  rm -rf "$OLD_BOOT"
+  mkdir -p "$OLD_BOOT"
+  for recovery_file in syslinux.cfg kernel initrd.gz memtest; do
+    test -s "$BOOT_CHECK/$recovery_file" ||
+      fail "ReadyNAS recovery boot file is missing: $recovery_file"
+    cp "$BOOT_CHECK/$recovery_file" "$OLD_BOOT/" ||
+      fail "Could not stage ReadyNAS recovery boot file: $recovery_file"
+  done
+  for recovery_label in OSReinstall MemoryTest TestDisks; do
+    grep -Eiq "^[[:space:]]*label[[:space:]]+$recovery_label([[:space:]]|$)" \
+      "$OLD_BOOT/syslinux.cfg" ||
+      fail "The ReadyNAS Syslinux config is missing $recovery_label"
+  done
+  cat > "$OLD_BOOT/syslinux.cfg" <<'EOF'
+serial 0 9600 0
+default OSReinstall
+
+label OSReinstall
+  kernel kernel
+  append initrd=initrd.gz reason=os_reinstall
+
+label MemoryTest
+  kernel memtest
+
+label TestDisks
+  kernel kernel
+  append initrd=initrd.gz reason=test_disks
+EOF
+}
+
+stage_recovery_bundle() {
+  rm -rf "$RECOVERY_STAGE"
+  mkdir -p "$RECOVERY_STAGE"
+  RECOVERY_LOADER_FOUND=0
+  for recovery_file in syslinux.cfg ldlinux.sys ldlinux.c32 syslinux.sys; do
+    test -e "$BOOT_CHECK/$recovery_file" || continue
+    test ! -L "$BOOT_CHECK/$recovery_file" -a \
+      -f "$BOOT_CHECK/$recovery_file" -a \
+      -s "$BOOT_CHECK/$recovery_file" ||
+      fail "The ReadyNAS recovery file is not a regular file: $recovery_file"
+    cp -p "$BOOT_CHECK/$recovery_file" "$RECOVERY_STAGE/" ||
+      fail "Could not stage ReadyNAS recovery file: $recovery_file"
+    case "$recovery_file" in
+      ldlinux.sys|syslinux.sys) RECOVERY_LOADER_FOUND=1 ;;
+    esac
+  done
+  test "$RECOVERY_LOADER_FOUND" = 1 ||
+    fail "The internal boot partition has no restorable Syslinux loader"
+  dd if="/dev/$USBDISK" of="$RECOVERY_STAGE/readynas.mbr" bs=446 count=1 ||
+    fail "Could not stage the existing boot record for recovery"
+  test -s "$RECOVERY_STAGE/readynas.mbr" ||
+    fail "The staged boot record is empty"
+  test -s "$RECOVERY_STAGE/syslinux.cfg" ||
+    fail "The staged ReadyNAS recovery config is empty"
+  cat > "$RECOVERY_STAGE/RESTORE.txt" <<EOF
+ReadyNAS boot recovery bundle
+
+This directory contains the original Syslinux loader/configuration files and
+the first 446 bytes of the original disk boot record. The recovery kernel,
+initrd, and memory tester remain at the boot filesystem root.
+
+Mount the internal USB boot filesystem. Delete Alpine's extlinux.conf, copy
+this directory's loader/configuration files over the mounted boot filesystem,
+and restore the MBR last with:
+
+  dd if=RECOVERY/readynas.mbr of=/dev/$USBDISK bs=446 count=1 conv=fsync
+
+Do not overwrite the partition table; restore only the 446-byte code area.
+EOF
+  test -s "$RECOVERY_STAGE/RESTORE.txt" ||
+    fail "The recovery instructions could not be staged"
+}
+
+if test "$SOURCE_OS" = readynas; then
+  USBDISK=$(lsblk -dnro NAME,MODEL | awk '/USB DISK/ {print $1}')
+  test "$(printf '%s\n' "$USBDISK" | grep -c .)" -eq 1 ||
+    fail "Expected exactly one internal USB DISK boot device"
+  BOOT_PARTITION="/dev/${USBDISK}1"
+  test -b "$BOOT_PARTITION" || fail "Internal USB boot partition is missing"
+  test "$(blkid -s TYPE -o value "$BOOT_PARTITION")" = vfat ||
+    fail "The internal ReadyNAS boot partition is not vfat"
+  if lsblk -nrpo MOUNTPOINT "/dev/$USBDISK" | grep -q '[^[:space:]]'; then
+    fail "The candidate internal USB disk has mounted partitions; refusing to alter it"
+  fi
+  mount -o ro "$BOOT_PARTITION" "$BOOT_CHECK" ||
+    fail "Cannot mount the internal USB boot partition read-only"
+  stage_readyos_fallback
+  stage_recovery_bundle
+else
+  BOOT_SPEC=$(awk '$2 == "/boot" {print $1; exit}' "$ROOT_CHECK/etc/fstab")
+  case "$BOOT_SPEC" in
+    UUID=*)
+      BOOT_DEVICE=$(blkid -U "${BOOT_SPEC#UUID=}") ||
+        fail "Cannot resolve the existing Alpine /boot UUID"
+      ;;
+    /dev/*) BOOT_DEVICE=$BOOT_SPEC ;;
+    *) fail "Cannot resolve the existing Alpine /boot entry in fstab" ;;
+  esac
+  test -b "$BOOT_DEVICE" ||
+    fail "The existing Alpine /boot device is unavailable: $BOOT_DEVICE"
+  INTERNAL_BOOT_DISK=$(lsblk -dnro NAME,MODEL | awk '/USB DISK/ {print $1}')
+  test "$(printf '%s\n' "$INTERNAL_BOOT_DISK" | grep -c .)" -eq 1 ||
+    fail "Cannot uniquely identify the internal USB boot device"
+  BOOT_PARENT=$(lsblk -nro PKNAME "$BOOT_DEVICE")
+  test "$BOOT_PARENT" = "$INTERNAL_BOOT_DISK" ||
+    fail "The Alpine /boot entry does not belong to the internal boot device"
+  USBDISK=$INTERNAL_BOOT_DISK
+  BOOT_PARTITION=$(readlink -f "$BOOT_DEVICE")
+  test "$BOOT_PARTITION" = "/dev/${USBDISK}1" ||
+    fail "Alpine /boot is not the expected first internal boot partition"
+  test "$BOOT_DEVICE" != "$ROOT_DEVICE" -a "$BOOT_DEVICE" != "$DATA_DEVICE" ||
+    fail "The existing Alpine /boot entry unexpectedly points to an md array"
+  test "$(blkid -s TYPE -o value "$BOOT_DEVICE")" = vfat ||
+    fail "The existing Alpine /boot filesystem is not vfat"
+  mount -o ro "$BOOT_DEVICE" "$BOOT_CHECK" ||
+    fail "Cannot inspect the existing Alpine boot filesystem read-only"
+  test -s "$BOOT_CHECK/extlinux.conf" ||
+    fail "The existing Alpine boot filesystem has no extlinux.conf"
+  stage_readyos_fallback
 fi
 
-# --------------------------------------------------------
-# create the answers file
-cat - > /root/answers <<-__EOF__
-KEYMAPOPTS="%KEYMAP% %KEYMAP%"
-HOSTNAMEOPTS="-n ${MEHOST}"
-DNSOPTS="-d ${MEDOMAIN} ${MEDNSSRV}"
-INTERFACESOPTS="${INTERFACESOPTS}"
-TIMEZONEOPTS="-z ${METIMEZONE}"
-PROXYOPTS=none
-APKREPOSOPTS="-c -1"
-SSHDOPTS="-c openssh"
-USEROPTS="-a -g \"audio video netdev\" admin"
-NTPOPTS="-c chrony"
-# since we're using setup-disk /mnt
-DISKOPTS="-z --please-dont-do-anything"
-__EOF__
+SERVICE_STAGE=/tmp/rnx-service-backup
+rm -rf "$SERVICE_STAGE"
+mkdir -m 700 "$SERVICE_STAGE"
+: > "$SERVICE_STAGE/enabled-services.txt"
+printf '%s\n' "$SOURCE_OS" > "$SERVICE_STAGE/source-os"
 
-# --------------------------------------------------------
-# Now run basic setup and fail for disk configuration
-setup-alpine -e -f /root/answers
+copy_service_paths() {
+  service=$1
+  shift
+  for config_path in "$@"; do
+    source_path="$ROOT_CHECK/$config_path"
+    if test -e "$source_path" || test -L "$source_path"; then
+      test ! -L "$source_path" ||
+        fail "Refusing symlinked $service config: /$config_path"
+      if test -d "$source_path"; then
+        unsafe_entry=$(find "$source_path" ! -type d ! -type f -print -quit)
+        test -z "$unsafe_entry" ||
+          fail "Refusing non-regular entry in $service config: $unsafe_entry"
+      else
+        test -f "$source_path" ||
+          fail "Refusing non-regular $service config: /$config_path"
+      fi
+      mkdir -p "$SERVICE_STAGE/$service/$(dirname "$config_path")"
+      cp -a "$source_path" "$SERVICE_STAGE/$service/$config_path" ||
+        fail "Could not back up $service config: /$config_path"
+    fi
+  done
+}
 
-# ==
-# Optional additional stuff here, like
-# - creating the original users defined on the ReadyNAS
-# - change the passwords
-# - set up SSH keys
-# - ...
-# ===
+if test "$HAS_AVAHI" = 1; then
+  printf '%s\n' avahi >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths avahi etc/avahi etc/default/avahi-daemon
+fi
+if test "$HAS_SNMP" = 1; then
+  printf '%s\n' snmp >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths snmp etc/snmp etc/default/snmpd etc/conf.d/snmpd
+fi
+if test "$HAS_PROFTPD" = 1; then
+  printf '%s\n' proftpd >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths proftpd etc/proftpd.conf etc/proftpd \
+    etc/default/proftpd etc/conf.d/proftpd
+fi
+if test "$HAS_RSYNC" = 1; then
+  printf '%s\n' rsync >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths rsync etc/rsyncd.conf etc/rsyncd.secrets \
+    etc/rsyncd.d etc/default/rsync etc/conf.d/rsyncd
+fi
+if test "$HAS_SAMBA" = 1; then
+  printf '%s\n' samba >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths samba etc/samba etc/frontview/samba etc/conf.d/samba
+fi
+if test "$HAS_NUT" = 1; then
+  printf '%s\n' nut >> "$SERVICE_STAGE/enabled-services.txt"
+  copy_service_paths nut etc/nut etc/conf.d/nut-upsd \
+    etc/conf.d/nut-upsmon etc/conf.d/nut-powerfail
+fi
+copy_service_paths mail-relay etc/msmtprc etc/msmtp etc/aliases
+
+# This is the preflight commit boundary. Everything above modifies only the
+# live ISO environment or performs read-only source inspection.
+blockdev --setrw "$DATA_DEVICE" ||
+  fail "Cannot temporarily enable writes for the data-array backup"
+if ! mount -o remount,rw "$DATA_CHECK"; then
+  fail "Cannot temporarily remount the data array to write the requested backup"
+fi
+ORIGINAL_UMASK=$(umask)
+umask 077
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+rm -f "$BACKUP_DIR/.owner.new" "$BACKUP_DIR/boot.tar.gz.new" \
+  "$BACKUP_DIR/readynas.mbr.new"
+if test "$SOURCE_OS" = readynas; then
+  tar -czf "$BACKUP_DIR/boot.tar.gz.new" -C "$BOOT_CHECK" . ||
+    fail "Could not back up the existing boot files to the data array"
+  dd if="/dev/$USBDISK" of="$BACKUP_DIR/readynas.mbr.new" bs=446 count=1 ||
+    fail "Could not back up the existing boot record to the data array"
+  mv -f "$BACKUP_DIR/boot.tar.gz.new" "$BACKUP_DIR/boot.tar.gz"
+  mv -f "$BACKUP_DIR/readynas.mbr.new" "$BACKUP_DIR/readynas.mbr"
+fi
+
+if test -L "$BACKUP_DIR/services.new" ||
+   { test -e "$BACKUP_DIR/services.new" &&
+     ! test -d "$BACKUP_DIR/services.new"; } ||
+   test -L "$BACKUP_DIR/services.previous" ||
+   { test -e "$BACKUP_DIR/services.previous" &&
+     ! test -d "$BACKUP_DIR/services.previous"; }; then
+  fail "Unexpected type at the service backup staging path"
+fi
+rm -rf "$BACKUP_DIR/services.new" "$BACKUP_DIR/services.previous"
+mkdir -m 700 "$BACKUP_DIR/services.new"
+cp -a "$SERVICE_STAGE/." "$BACKUP_DIR/services.new/" ||
+  fail "Could not stage the service-only backup on the data array"
+test -f "$BACKUP_DIR/services.new/enabled-services.txt" ||
+  fail "The service backup manifest is missing"
+if test -d "$BACKUP_DIR/services"; then
+  mv "$BACKUP_DIR/services" "$BACKUP_DIR/services.previous" ||
+    fail "Could not rotate the previous service backup"
+fi
+if ! mv "$BACKUP_DIR/services.new" "$BACKUP_DIR/services"; then
+  if test -d "$BACKUP_DIR/services.previous"; then
+    mv "$BACKUP_DIR/services.previous" "$BACKUP_DIR/services"
+  fi
+  fail "Could not activate the refreshed service backup"
+fi
+rm -rf "$BACKUP_DIR/services.previous"
+sync
+
+test -f "$BACKUP_DIR/services/enabled-services.txt" ||
+  fail "The data-array service backup did not verify"
+test "$(cat "$BACKUP_DIR/services/source-os")" = "$SOURCE_OS" ||
+  fail "The data-array service backup source marker did not verify"
+if test "$SOURCE_OS" = readynas; then
+  test -s "$BACKUP_DIR/boot.tar.gz" -a -s "$BACKUP_DIR/readynas.mbr" ||
+    fail "The data-array boot backups are incomplete; refusing to format root"
+  tar -tzf "$BACKUP_DIR/boot.tar.gz" >/dev/null ||
+    fail "The data-array boot backup did not verify"
+fi
+
+restore_readyos_fallback() {
+  target=$1
+  for recovery_file in kernel initrd.gz memtest syslinux.cfg; do
+    cp "$OLD_BOOT/$recovery_file" "$target/" ||
+      fail "Could not restore ReadyNAS recovery file: $recovery_file"
+  done
+}
+
+printf '%s\n' 'managed-by=rnx-alpine' > "$BACKUP_DIR/.owner.new"
+mv -f "$BACKUP_DIR/.owner.new" "$BACKUP_DIR/.owner"
+mount -o remount,ro "$DATA_CHECK" ||
+  fail "Cannot return the data array to read-only mode"
+blockdev --setro "$DATA_DEVICE" ||
+  fail "Cannot set the data array read-only"
+umask "$ORIGINAL_UMASK"
 
 # --------------------------------------------------------
 # Tweak /etc/issue, clear /etc/motd
@@ -348,72 +884,22 @@ __EOF__
 #
 # =========================================================
 
-# set the root password
-echo "root:password" | chpasswd
-sync
+configure_password_ssh /etc/ssh/sshd_config
 
-# --------------------------------------------------------
-# source the ReadyNAS setup
-. /mnt/rnos_bak/etc/default/services
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<EOF
+{"data-root":"/apps/docker"}
+EOF
 
-if test "${NFS}" = "1"; then
-  rc-update add nfs || true
-else
-  rc-update del nfs || true
-fi
+write_nftables_config /etc/nftables.nft
 
-if test "${PROFTPD}" = "1"; then
-  rc-update add proftpd || true
-else
-  rc-update del proftpd || true
-fi
-
-if test "${SAMBA}" = "1"; then
-  rc-update add samba || true
-else
-  rc-update del samba || true
-fi
-
-if test "${RSYNC}" = "1"; then
-  rc-update add rsyncd || true
-else
-  rc-update del rsyncd || true
-fi
-
-if test "${SNMPD}" = "1"; then
-  rc-update add snmpd || true
-else
-  rc-update del snmpd || true
-fi
-
-if test "${AVAHI}" = "1"; then
-  rc-update add avahi-daemon || true
-else
-  rc-update del avahi-daemon || true
-fi
-
-# let's start cups and have it listen on all ports
-# sed -i -e 's/^Listen localhost:631/Listen 631/g' /etc/cups/cupsd.conf
-# sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
-# find active interfaces
-CUPSALLOW=
-ETHS="`ifconfig | grep Ethernet | awk '{ print $1 }'`"
-ETHS=${ETHS//:}
-for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
-  # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
-  # for IPAD in ${IPADDRS}; do
-  #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
-  # done
-done
-
-# Note: use '#' as separator since CUPSALLOW contains '/'
-sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
-adduser root lpadmin
-rc-update add cupsd default
-
-# force ssh running
-rc-update add ssh default
+rc-update add cronie default
+rc-update add nas-fan-control default
+rc-update add docker default
+rc-update add nftables default
+rc-update add sshd default
+rc-update add mdadm-raid boot
+rc-update add mdadm default
 
 # make damn sure we run on first boot after alpine install
 rc-update add local boot
@@ -424,73 +910,366 @@ rc-update add local boot
 #
 # =========================================================
 
-setup-disk /mnt
+umount "$ROOT_CHECK" || fail "Could not release the read-only root preflight mount"
+umount "$DATA_CHECK" || fail "Could not release the read-only data preflight mount"
+blockdev --setrw "$ROOT_DEVICE" ||
+  fail "Cannot enable writes on the root array"
+ROOT_WRITABLE=1
+mkdir -p /mnt
+umount "$BOOT_CHECK" ||
+  fail "Could not release the boot preflight mount"
+mount "$BOOT_PARTITION" "$BOOT_CHECK" ||
+  fail "Cannot remount the internal USB boot partition for replacement"
+find "$BOOT_CHECK" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + ||
+  fail "Could not clear the internal boot partition"
+restore_readyos_fallback "$BOOT_CHECK"
+umount "$BOOT_CHECK" || fail "Could not release the replaced boot partition"
 
-# --------------------------------------------------------
-# Fix root= in /boot/extlinux.conf to use UUID instead
-# - run blkid to get UUID of $OSVOL
-OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-# kernel doesn't like quoted strings, fstab needs 'em ...
-OSTAB=`echo ${OSUUID} | sed -e 's/"//g'`
-echo "Found $OSTAB for new root partition"
-sed -i -e "s/root=[A-Za-z0-9/=\":-]\+/root=$OSTAB/g" /mnt/boot/extlinux.conf
-sed -i -e "s/ quiet / /g" /mnt/boot/extlinux.conf
+mkfs.btrfs -f -L alpine-root "$ROOT_DEVICE" ||
+  fail "Could not format the verified OS root array"
+mount -t btrfs -o subvolid=5 "$ROOT_DEVICE" /mnt ||
+  fail "Could not mount the new Btrfs root at /mnt"
+mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATA_DEVICE" /mnt/data ||
+  fail "Cannot mount the data array read-only under /mnt/data"
+mount "$BOOT_PARTITION" /mnt/boot ||
+  fail "Cannot mount the internal USB boot partition at /mnt/boot"
 
-# --------------------------------------------------------
-# Fix /etc/fstab for new system
-echo "${OSUUID}   /           btrfs   rw,relatime,space_cache,subvol=/        0 1" >  /mnt/etc/fstab
-echo "${OSUUID}   /data       btrfs   rw,relatime,space_cache,subvol=/        0 2" >> /mnt/etc/fstab
-echo "${OSUUID}   /apps       btrfs   rw,relatime,space_cache,subvol=/.apps   0 2" >> /mnt/etc/fstab
-echo "${OSUUID}   /home       btrfs   rw,relatime,space_cache,subvol=/home    0 2" >> /mnt/etc/fstab
+mdadm --detail --scan > /etc/mdadm.conf ||
+  fail "Could not write mdadm array configuration"
+printf 'MAILADDR root\nPROGRAM /etc/local.d/mdadm-alert\n' >> /etc/mdadm.conf
 
-# --------------------------------------------------------
-# mount the boot disk
-USBUUID=`blkid | grep "^/dev/${USBDISK}1" | awk '{ match($0, /UUID="[A-Fa-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test -z "${USBUUID}"; then
-  echo "Oops, there's no UUID for /dev/${USBDISK}1"
-  exit 111
+setup-disk -B syslinux /mnt </dev/null ||
+  fail "setup-disk failed; the data array remained read-only"
+
+BACKUP_DIR=/mnt/data/.rnx-alpine-backup
+mkdir -p /mnt/dev /mnt/proc /mnt/sys
+mount --bind /dev /mnt/dev ||
+  fail "Could not prepare the target root to install packages"
+if ! mount --bind /proc /mnt/proc; then
+  umount /mnt/dev
+  fail "Could not bind /proc for target package operations"
 fi
-echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
-
-# --------------------------------------------------------
-# Find other UUIDs
-ROOTUUID=`blkid | grep "\"${ROOTFS}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test ! -z "${ROOTUUID}"; then
-  echo "${ROOTUUID}   /rnos_bak   btrfs   rw,relatime,space_cache,subvol=/        0 2" >>  /mnt/etc/fstab
+if ! mount --bind /sys /mnt/sys; then
+  umount /mnt/proc
+  umount /mnt/dev
+  fail "Could not bind /sys for target package operations"
 fi
+REPOSITORY_ARGUMENTS=
+for repository in $(awk '
+  { sub(/#.*/, ""); for (i=1; i<=NF; i++) if ($i ~ /^https?:\/\//) print $i }
+' /etc/apk/repositories); do
+  REPOSITORY_ARGUMENTS="$REPOSITORY_ARGUMENTS --repository $repository"
+done
+if test -z "$REPOSITORY_ARGUMENTS"; then
+  umount /mnt/sys
+  umount /mnt/proc
+  umount /mnt/dev
+  fail "No package repositories are available for target package operations"
+fi
+if ! apk --root /mnt add --update-cache $REPOSITORY_ARGUMENTS \
+  $BASE_PACKAGES $TARGET_PACKAGES "$@"; then
+  umount /mnt/sys
+  umount /mnt/proc
+  umount /mnt/dev
+  fail "Could not install reset packages and previously enabled services:$OPTIONAL_SERVICES"
+fi
+umount /mnt/sys ||
+  fail "Could not release target /sys after package operations"
+umount /mnt/proc ||
+  fail "Could not release target /proc after package operations"
+umount /mnt/dev ||
+  fail "Could not release target /dev after package operations"
 
-for ADD in ${ADDMNT}; do
-  SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
-  SUBUUID=`blkid | grep "\"${ADD}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  if test ! -z "${SUBUUID}"; then
-    echo "${SUBUUID} /${SUBPATH}   btrfs   rw,relatime,space_cache,subvol=/${SUBPATH}        0 2" >>  /mnt/etc/fstab
-  fi
+mkdir -p /mnt/root
+cp -p /root/answers /mnt/root/answers ||
+  fail "Could not preserve the migration answer file on the root array"
+test -x /mnt/usr/bin/msmtp || fail "msmtp was not installed on the target"
+rm -f /mnt/usr/sbin/sendmail
+ln -s /usr/bin/msmtp /mnt/usr/sbin/sendmail ||
+  fail "Could not configure msmtp as the sendmail-compatible relay"
+configure_password_ssh /mnt/etc/ssh/sshd_config
+root_hash=$(awk -F: '$1 == "root" {print $2}' /mnt/etc/shadow)
+test -n "$root_hash" && test "$root_hash" != '!' &&
+  test "$root_hash" != '*' ||
+  fail "The root account has no usable password for SSH access"
+grep -q '^admin:' /mnt/etc/passwd ||
+  fail "The reset target has no admin account for SSH access"
+admin_hash=$(awk -F: '$1 == "admin" {print $2}' /mnt/etc/shadow)
+test -n "$admin_hash" && test "$admin_hash" != '!' &&
+  test "$admin_hash" != '*' ||
+  fail "The admin account has no usable password for SSH access"
+cp -p /etc/mdadm.conf /mnt/etc/mdadm.conf ||
+  fail "Could not install the detected array definitions in the target"
+
+MODULES_FILE=/mnt/etc/modules
+test ! -L "$MODULES_FILE" ||
+  fail "Refusing to overwrite symlinked target modules file"
+if test -e "$MODULES_FILE" && ! test -f "$MODULES_FILE"; then
+  fail "Target modules path is not a regular file"
+fi
+touch "$MODULES_FILE" ||
+  fail "Could not create the target modules file"
+for module in btrfs raid0 raid1 raid10 raid456 vfat nct6775 it87; do
+  grep -qx "$module" "$MODULES_FILE" ||
+    printf '%s\n' "$module" >> "$MODULES_FILE" ||
+    fail "Could not enable target kernel module $module"
 done
 
-echo "/dev/cdrom    /media/cdrom    iso9660 noauto,ro     0   0" >> /mnt/etc/fstab
-# echo "/dev/usbdisk  /media/cdrom    vfat    noauto        0   0" >> /mnt/etc/fstab
-echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
+MKINITFS_CONFIG=/mnt/etc/mkinitfs/mkinitfs.conf
+test ! -L "$MKINITFS_CONFIG" ||
+  fail "Refusing to overwrite symlinked mkinitfs config"
+mkdir -p /mnt/etc/mkinitfs
+if test -f "$MKINITFS_CONFIG"; then
+  feature_line_count=$(grep -c '^[[:space:]]*features=' "$MKINITFS_CONFIG" || :)
+  test "$feature_line_count" -eq 1 ||
+    fail "Expected exactly one features setting in mkinitfs.conf"
+  MKINITFS_FEATURES=$(sed -n \
+    's/^[[:space:]]*features="\([^"]*\)".*/\1/p' "$MKINITFS_CONFIG")
+  test -n "$MKINITFS_FEATURES" ||
+    fail "Could not read the mkinitfs feature list"
+else
+  MKINITFS_FEATURES="ata base ide scsi usb virtio ext4 nvme"
+fi
+case "$MKINITFS_FEATURES" in
+  *[!A-Za-z0-9_\ -]*)
+    fail "Unexpected character in mkinitfs feature list" ;;
+esac
+case " $MKINITFS_FEATURES " in *" raid "*) ;; *)
+  MKINITFS_FEATURES="$MKINITFS_FEATURES raid" ;;
+esac
+case " $MKINITFS_FEATURES " in *" btrfs "*) ;; *)
+  MKINITFS_FEATURES="$MKINITFS_FEATURES btrfs" ;;
+esac
+if test -f "$MKINITFS_CONFIG"; then
+  sed -i "s|^[[:space:]]*features=.*|features=\"$MKINITFS_FEATURES\"|" \
+    "$MKINITFS_CONFIG" ||
+    fail "Could not enable RAID and Btrfs in mkinitfs.conf"
+else
+  printf 'features="%s"\n' "$MKINITFS_FEATURES" > "$MKINITFS_CONFIG" ||
+    fail "Could not create mkinitfs.conf with RAID and Btrfs support"
+fi
 
-# --------------------------------------------------------
-# set flag for first boot
+test -f "$BACKUP_DIR/services/enabled-services.txt" ||
+  fail "The service backup manifest is unavailable on the data array"
+test -f "$BACKUP_DIR/services/source-os" ||
+  fail "The service backup source marker is unavailable on the data array"
+test "$(cat "$BACKUP_DIR/services/source-os")" = "$SOURCE_OS" ||
+  fail "The service backup source marker does not match the detected OS"
+
+restore_service_paths() {
+  service=$1
+  shift
+  for config_path in "$@"; do
+    source_path="$BACKUP_DIR/services/$service/$config_path"
+    if test -e "$source_path" || test -L "$source_path"; then
+      target_path="/mnt/$config_path"
+      test ! -L "$source_path" -a ! -L "$target_path" ||
+        fail "Refusing symlinked $service config during restore: /$config_path"
+      if test -d "$source_path"; then
+        if test -e "$target_path" && ! test -d "$target_path"; then
+          fail "Target $service config path is not a directory: /$config_path"
+        fi
+        mkdir -p "$target_path"
+        cp -a "$source_path/." "$target_path/" ||
+          fail "Could not restore $service config: /$config_path"
+      else
+        test -f "$source_path" ||
+          fail "Service config backup is not a regular file: /$config_path"
+        if test -e "$target_path" && ! test -f "$target_path"; then
+          fail "Target $service config path is not a regular file: /$config_path"
+        fi
+        mkdir -p "/mnt/$(dirname "$config_path")"
+        cp -a "$source_path" "$target_path" ||
+          fail "Could not restore $service config: /$config_path"
+      fi
+    fi
+  done
+}
+
+while IFS= read -r service; do
+  case "$service" in
+    avahi)
+      restore_service_paths avahi etc/avahi etc/default/avahi-daemon ;;
+    snmp)
+      restore_service_paths snmp etc/snmp etc/default/snmpd etc/conf.d/snmpd ;;
+    proftpd)
+      restore_service_paths proftpd etc/proftpd.conf etc/proftpd \
+        etc/default/proftpd etc/conf.d/proftpd ;;
+    rsync)
+      restore_service_paths rsync etc/rsyncd.conf etc/rsyncd.secrets \
+        etc/rsyncd.d etc/default/rsync etc/conf.d/rsyncd ;;
+    samba)
+      restore_service_paths samba etc/samba etc/frontview/samba etc/conf.d/samba ;;
+    nut)
+      restore_service_paths nut etc/nut etc/conf.d/nut-upsd \
+        etc/conf.d/nut-upsmon etc/conf.d/nut-powerfail ;;
+    '') ;;
+    *) fail "Unknown service in the service backup manifest: $service" ;;
+  esac
+done < "$BACKUP_DIR/services/enabled-services.txt"
+if test -d "$BACKUP_DIR/services/mail-relay"; then
+  restore_service_paths mail-relay etc/msmtprc etc/msmtp etc/aliases
+fi
+
+for runlevel_dir in /mnt/etc/runlevels/*; do
+  test -d "$runlevel_dir" || continue
+  for service in avahi avahi-daemon snmpd proftpd rsync rsyncd \
+    samba samba-server smbd nmbd nut nut-server nut-client nut-upsd \
+    nut-upsmon nut-powerfail; do
+    if test -L "$runlevel_dir/$service"; then
+      rm -f "$runlevel_dir/$service" ||
+        fail "Could not keep optional service disabled: $service"
+    fi
+  done
+done
+
+for service in mdev mdev-trigger; do
+  for runlevel_dir in /mnt/etc/runlevels/*; do
+    test -d "$runlevel_dir" || continue
+    rm -f "$runlevel_dir/$service"
+  done
+done
+
+for service_runlevel in \
+  'udev sysinit' 'udev-trigger sysinit' 'udev-settle sysinit' \
+  'udev-postmount default' \
+  'modules boot' 'networking boot' 'sshd default' 'cronie default' \
+  'nas-fan-control default' 'docker default' 'nftables default' \
+  'mdadm-raid boot' 'mdadm default' 'local boot'; do
+  set -- $service_runlevel
+  if test ! -x "/mnt/etc/init.d/$1"; then
+    fail "Required target OpenRC service is missing: $1"
+  fi
+  rc-update -s /mnt add "$1" "$2" ||
+    fail "Could not enable required target service $1 in $2"
+done
+
+# Install a known firewall policy after restoring service configs. It always
+# accepts SSH and does not open ports for optional services.
+write_nftables_config /mnt/etc/nftables.nft
+
+ROOTUUID=$(blkid -s UUID -o value "$ROOT_DEVICE") ||
+  fail "Could not read the new root filesystem UUID"
+DATAUUID=$(blkid -s UUID -o value "$DATA_DEVICE") ||
+  fail "Could not read the data filesystem UUID"
+USBUUID=$(blkid -s UUID -o value "$BOOT_PARTITION") ||
+  fail "Could not read the internal USB boot filesystem UUID"
+test -s /mnt/boot/extlinux.conf ||
+  fail "setup-disk did not generate /boot/extlinux.conf"
+if ! grep -Fq "root=$ROOT_DEVICE" /mnt/boot/extlinux.conf &&
+   ! grep -Fq "root=UUID=$ROOTUUID" /mnt/boot/extlinux.conf; then
+  fail "extlinux.conf does not point to the detected RAID root $ROOT_DEVICE"
+fi
+grep -q 'rootfstype=btrfs' /mnt/boot/extlinux.conf ||
+  fail "extlinux.conf does not specify the Btrfs root filesystem"
+BOOT_ASSETS=$(awk '
+  tolower($1) == "linux" || tolower($1) == "kernel" ||
+  tolower($1) == "initrd" {print $2}
+' /mnt/boot/extlinux.conf)
+test -n "$BOOT_ASSETS" ||
+  fail "The generated Extlinux config has no kernel/initrd entries"
+INITRD_ASSET=$(awk 'tolower($1) == "initrd" {print $2; exit}' \
+  /mnt/boot/extlinux.conf)
+test -n "$INITRD_ASSET" ||
+  fail "The generated Extlinux config has no initramfs entry"
+case "$INITRD_ASSET" in
+  /boot/*) INITRD_OUTPUT="$INITRD_ASSET" ;;
+  /*) INITRD_OUTPUT="/boot$INITRD_ASSET" ;;
+  *) INITRD_OUTPUT="/boot/$INITRD_ASSET" ;;
+esac
+KERNEL_VERSION=
+for module_dir in /mnt/lib/modules/*; do
+  test -d "$module_dir" || continue
+  test -z "$KERNEL_VERSION" ||
+    fail "Multiple target kernel versions found; cannot safely select initramfs"
+  KERNEL_VERSION=${module_dir##*/}
+done
+test -n "$KERNEL_VERSION" ||
+  fail "No installed target kernel modules found for initramfs generation"
+chroot /mnt /sbin/mkinitfs -o "$INITRD_OUTPUT" "$KERNEL_VERSION" ||
+  fail "Could not regenerate initramfs with md RAID and Btrfs support"
+while IFS= read -r boot_asset; do
+  case "$boot_asset" in *..*|*\\*) fail "Unsafe boot asset path in extlinux.conf" ;; esac
+  case "$boot_asset" in
+    /boot/*) boot_asset_path="/mnt$boot_asset" ;;
+    /*) boot_asset_path="/mnt/boot$boot_asset" ;;
+    *) boot_asset_path="/mnt/boot/$boot_asset" ;;
+  esac
+  test -s "$boot_asset_path" ||
+    fail "An Extlinux kernel/initrd file is missing: $boot_asset"
+done <<EOF
+$BOOT_ASSETS
+EOF
+
+cat > /mnt/etc/fstab <<EOF
+UUID=$ROOTUUID / btrfs rw,relatime,subvolid=5 0 1
+UUID=$DATAUUID /data btrfs rw,relatime,subvolid=5 0 2
+UUID=$DATAUUID /apps btrfs rw,relatime,subvol=/.apps 0 2
+UUID=$DATAUUID /home btrfs rw,relatime,subvol=/home 0 2
+UUID=$USBUUID /boot vfat rw,norelatime,noatime 0 2
+/dev/cdrom /media/cdrom iso9660 noauto,ro 0 0
+tmpfs /tmp tmpfs nosuid,nodev 0 0
+EOF
+cat "$EXTRA_FSTAB" >> /mnt/etc/fstab ||
+  fail "Could not add preserved extra-array mappings to the new fstab"
+if test "$SWAP_FOUND" = 1; then
+  if test -L /mnt/etc/sysctl.conf ||
+     { test -e /mnt/etc/sysctl.conf && ! test -f /mnt/etc/sysctl.conf; }; then
+    fail "Unexpected sysctl.conf type; refusing to set swap policy"
+  fi
+  touch /mnt/etc/sysctl.conf ||
+    fail "Could not create the target sysctl.conf"
+  sed -i '/^[[:space:]]*vm\.swappiness[[:space:]]*=/d' /mnt/etc/sysctl.conf ||
+    fail "Could not remove conflicting swappiness settings"
+  printf '\nvm.swappiness = 0\n' >> /mnt/etc/sysctl.conf ||
+    fail "Could not configure low swap usage"
+fi
+while read -r source mountpoint fstype options dump pass; do
+  test -n "$source" || continue
+  case "$mountpoint" in
+    /data/*|none) ;;
+    *) mkdir -p "/mnt$mountpoint" ||
+      fail "Could not create extra-array mountpoint: $mountpoint" ;;
+  esac
+done < "$EXTRA_FSTAB"
+
+restore_readyos_fallback /mnt/boot
+if test "$SOURCE_OS" = readynas; then
+  mount -o remount,rw /mnt/boot ||
+    fail "Cannot make the internal boot filesystem writable for recovery files"
+  BOOT_WRITE_TEST=/mnt/boot/.rnx-write-test-$$
+  : > "$BOOT_WRITE_TEST" ||
+    fail "The internal boot filesystem is not writable"
+  rm -f "$BOOT_WRITE_TEST" ||
+    fail "Cannot remove the internal boot write test"
+  test ! -e /mnt/boot/.rnx-recovery ||
+    fail "The ReadyNAS recovery destination unexpectedly already exists"
+  cp -a "$RECOVERY_STAGE" /mnt/boot/.rnx-recovery ||
+    fail "Could not install the uncompressed ReadyNAS recovery bundle"
+  sync
+  test -s /mnt/boot/.rnx-recovery/readynas.mbr &&
+    test -s /mnt/boot/.rnx-recovery/syslinux.cfg &&
+    test -s /mnt/boot/.rnx-recovery/RESTORE.txt ||
+    fail "The on-boot ReadyNAS recovery bundle did not verify"
+  if ! test -s /mnt/boot/.rnx-recovery/ldlinux.sys &&
+     ! test -s /mnt/boot/.rnx-recovery/syslinux.sys; then
+    fail "The on-boot ReadyNAS recovery bundle has no Syslinux loader"
+  fi
+fi
+grep -Eiq '^[[:space:]]*default[[:space:]]+OSReinstall([[:space:]]|$)' \
+  /mnt/boot/syslinux.cfg ||
+  fail "The installed ReadyNAS Syslinux fallback does not default to OSReinstall"
+for recovery_label in OSReinstall MemoryTest TestDisks; do
+  grep -Eiq "^[[:space:]]*label[[:space:]]+$recovery_label([[:space:]]|$)" \
+    /mnt/boot/syslinux.cfg ||
+    fail "The installed ReadyNAS Syslinux fallback is missing $recovery_label"
+done
+test -s /mnt/boot/kernel -a -s /mnt/boot/initrd.gz -a \
+  -s /mnt/boot/memtest ||
+  fail "The installed ReadyNAS recovery payload is incomplete"
+
 touch /mnt/boot/.readynas_converted
-
-# --------------------------------------------------------
-# check for syslinux.cfg and move if present
-if test -f /mnt/boot/syslinux.cfg; then
-  mv /mnt/boot/syslinux.cfg /mnt/boot/syslinux.cfg.old
-fi
-
-# --------------------------------------------------------
-# remove quit from kernel command line, try to force video
-sed -i -e "s/ quiet/ video=1024x768@60/g" /mnt/boot/extlinux.conf
-
-# --------------------------------------------------------
-# allow root login with password
-SSHPW=`grep "^PermitRootLogin yes" /mnt/etc/ssh/sshd_config`
-if test -z "${SSHPW}"; then
-  sed -i -e 's/\(#PermitRootLogin.*\)/\1\nPermitRootLogin yes/g' /mnt/etc/ssh/sshd_config
-fi
 
 # =========================================================
 # 
