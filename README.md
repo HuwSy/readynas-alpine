@@ -298,7 +298,7 @@ If you want to tweak the converter you will need to roll your own ISO.
      
 1. clone this repo:
 
-   `git clone https://github.com/HuwSy/rnx-alpine`
+   `git clone https://github.com/HuwSy/readynas-alpine`
 
 1. run the script to create the build user (optional if you already have one):
 
@@ -312,12 +312,11 @@ If you want to tweak the converter you will need to roll your own ISO.
 
 1. check out the repo again (yeah, I know ...)
 
-   `git clone https://github.com/HuwSy/rnx-alpine`
+   `git clone https://github.com/HuwSy/readynas-alpine`
 
 1. make necessary/intended changes to
    - `template/genapkovl.template`
    - `template/preseed.template`
-ssh root@localhost -p 2222
 
    **Note:** For debugging have a look at the code sections marked with `!!! HINT !!!`
 
