@@ -291,10 +291,11 @@ If you want to tweak the converter you will need to roll your own ISO.
      on that build host. These permissions are not added to the ReadyNAS image.
      Something such as;
 
-   - qemu-img create -f qcow2 alpine.qcow2 8G
-   - qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm
-   - vncviewer 127.0.0.1:5900
-   - ssh root@localhost -p 2222
+   - `qemu-img create -f qcow2 alpine.qcow2 16G`
+   - `qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm`
+   - `vncviewer 127.0.0.1:5900`
+   - `setup-alpine`
+   - `ssh root@localhost -p 2222`
      
 1. clone this repo, then navigate into it:
 
