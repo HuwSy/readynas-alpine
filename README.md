@@ -296,7 +296,7 @@ If you want to tweak the converter you will need to roll your own ISO.
    - vncviewer 127.0.0.1:5900
    - ssh root@localhost -p 2222
      
-1. clone this repo:
+1. clone this repo, then navigate into it:
 
    `git clone https://github.com/HuwSy/readynas-alpine`
 
@@ -310,7 +310,7 @@ If you want to tweak the converter you will need to roll your own ISO.
 
 #### As the build user
 
-1. check out the repo again (yeah, I know ...)
+1. check out the repo again (yeah, I know ...), and navigate again
 
    `git clone https://github.com/HuwSy/readynas-alpine`
 
