@@ -49,14 +49,14 @@ EOF
 
 configure_password_ssh() {
   target=$1
-  test ! -L "$target" || fail "Refusing to overwrite symlinked SSH config: $target"
-  test -f "$target" || echo "" >> "$target"
+  test ! -L "$target" || exit "Refusing to overwrite symlinked SSH config: $target"
+  test -f "$target" || echo "" >> "$target" || exit "Refusing to overwrite SSH config: $target"
   sed -i \
     -e '/^[[:space:]]*PasswordAuthentication[[:space:]]/d' \
     -e '/^[[:space:]]*PermitRootLogin[[:space:]]/d' \
     -e '/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]/d' \
     "$target" ||
-    fail "Could not update SSH authentication policy in $target"
+    exit "Could not update SSH authentication policy in $target"
   cat >> "$target" <<'EOF'
 PasswordAuthentication yes
 PermitRootLogin yes
@@ -71,28 +71,28 @@ set_initial_passwords() {
 
 prepare_live_recovery_access() {
   test ! -L "$MIGRATION_LOG" ||
-    fail "Refusing to use symlinked live migration log: $MIGRATION_LOG"
+    exit "Refusing to use symlinked live migration log: $MIGRATION_LOG"
   : > "$MIGRATION_LOG" ||
-    fail "Could not initialize live migration log"
+    exit "Could not initialize live migration log"
   chmod 600 "$MIGRATION_LOG" ||
-    fail "Could not secure live migration log"
+    exit "Could not secure live migration log"
 
   printf 'root:root\n' | chpasswd ||
-    fail "Could not set the live installer root password"
+    exit "Could not set the live installer root password"
   configure_password_ssh /etc/ssh/sshd_config
   ip link set eth0 up 2>/dev/null ||
-    fail "Could not bring up eth0 for recovery access"
+    exit "Could not bring up eth0 for recovery access"
   if ! rc-service networking --quiet status; then
     rc-service networking start </dev/null \
       >> "$MIGRATION_LOG" 2>&1 ||
-      fail "Could not start DHCP networking for recovery access"
+      exit "Could not start DHCP networking for recovery access"
   fi
   rc-service sshd start </dev/null \
     >> "$MIGRATION_LOG" 2>&1 ||
-    fail "Could not start the live recovery SSH service"
+    echo "Could not start the live recovery SSH service"
   sshd -t \
     >> "$MIGRATION_LOG" 2>&1 ||
-    fail "Could not validate the live SSH server configuration"
+    exit "Could not validate the live SSH server configuration"
   printf '%s\n' "Live recovery SSH enabled; root password is root" \
     >> "$MIGRATION_LOG"
   logger -t rnx-alpine \
