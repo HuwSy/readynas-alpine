@@ -289,9 +289,16 @@ If you want to tweak the converter you will need to roll your own ISO.
    - Use a disposable build VM if possible: `create_build_user.sh` runs
      `apk upgrade` and grants the `abuild` group passwordless unrestricted sudo
      on that build host. These permissions are not added to the ReadyNAS image.
+     Something such as;
+
+   - qemu-img create -f qcow2 alpine.qcow2 8G
+   - qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm
+   - vncviewer 127.0.0.1:5900
+   - ssh root@localhost -p 2222
+     
 1. clone this repo:
 
-   `git clone https://github.com/RustyDust/rnx-alpine`
+   `git clone https://github.com/HuwSy/rnx-alpine`
 
 1. run the script to create the build user (optional if you already have one):
 
@@ -305,11 +312,12 @@ If you want to tweak the converter you will need to roll your own ISO.
 
 1. check out the repo again (yeah, I know ...)
 
-   `git clone https://github.com/RustyDust/rnx-alpine`
+   `git clone https://github.com/HuwSy/rnx-alpine`
 
 1. make necessary/intended changes to
    - `template/genapkovl.template`
    - `template/preseed.template`
+ssh root@localhost -p 2222
 
    **Note:** For debugging have a look at the code sections marked with `!!! HINT !!!`
 
