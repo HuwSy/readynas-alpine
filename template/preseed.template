@@ -4,17 +4,36 @@ set -e
 MIGRATION_LOG=/tmp/rnx-alpine-migration.log
 MIGRATION_FAILURE_LOGGED=0
 
+# Keep the previous boot's log for diagnostics.
+if test -f "$MIGRATION_LOG" && test ! -L "$MIGRATION_LOG"; then
+  mv -f "$MIGRATION_LOG" "$MIGRATION_LOG.1"
+fi
+
+# Start logging immediately. All subsequent stdout and stderr,
+# including command output, goes directly into the live log.
+umask 077
+: > "$MIGRATION_LOG" || exit 1
+exec >> "$MIGRATION_LOG" 2>&1
+
+log() {
+  printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$*"
+}
+
 fail() {
   message="ERROR: $*"
-  printf '%s\n' "$message" >&2
-  if test ! -L "$MIGRATION_LOG"; then
-    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
-      >> "$MIGRATION_LOG"
-  fi
+  log "$message"
   logger -t rnx-alpine "$message" 2>/dev/null || :
   MIGRATION_FAILURE_LOGGED=1
   exit 111
 }
+
+log "================================================="
+log "RNX Alpine migration started"
+log "================================================="
+log "Logging to $MIGRATION_LOG"
+log "Shell: $0"
+log "Hostname: $(hostname 2>/dev/null || echo unknown)"
+log "================================================="
 
 write_nftables_config() {
   target=$1
@@ -70,30 +89,35 @@ set_initial_passwords() {
 }
 
 prepare_live_recovery_access() {
-  test ! -L "$MIGRATION_LOG" ||
-    fail "Refusing to use symlinked live migration log: $MIGRATION_LOG"
-  : > "$MIGRATION_LOG" ||
-    fail "Could not initialize live migration log"
-  chmod 600 "$MIGRATION_LOG" ||
-    fail "Could not secure live migration log"
+  log "Checking live recovery SSH configuration"
 
-  printf 'root:root\n' | chpasswd ||
-    fail "Could not set the live installer root password"
-  configure_password_ssh /etc/ssh/sshd_config
-  ip link set eth0 up 2>/dev/null ||
-    fail "Could not bring up eth0 for recovery access"
-  if ! rc-service networking --quiet status; then
-    rc-service networking start </dev/null \
-      >> "$MIGRATION_LOG" 2>&1 ||
-      fail "Could not start DHCP networking for recovery access"
+  # Root password is best effort.
+  if command -v chpasswd >/dev/null 2>&1; then
+    if printf 'root:root\n' | chpasswd; then
+      log "Root recovery password configured"
+    else
+      log "WARNING: Could not configure root recovery password"
+    fi
+  else
+    log "WARNING: chpasswd unavailable"
   fi
-  rc-service sshd start </dev/null \
-    >> "$MIGRATION_LOG" 2>&1 ||
-    true
-  printf '%s\n' "Live recovery SSH enabled; root password is root" \
-    >> "$MIGRATION_LOG"
-  logger -t rnx-alpine \
-    "Live recovery SSH enabled on DHCP; root password is root" 2>/dev/null || :
+
+  # Configure SSH only if OpenSSH is available.
+  # Never start sshd here.
+  if command -v sshd >/dev/null 2>&1 &&
+     test -f /etc/ssh/sshd_config; then
+
+    if configure_password_ssh /etc/ssh/sshd_config; then
+      log "Live SSH configuration updated"
+    else
+      log "WARNING: Could not configure live SSH"
+    fi
+  else
+    log "WARNING: OpenSSH is not available in the live environment"
+  fi
+
+  log "Live recovery preparation complete"
+  log "No SSH service start requested"
 }
 
 protect_md_arrays() {
@@ -1138,7 +1162,7 @@ for service_runlevel in \
   if test ! -x "/mnt/etc/init.d/$1"; then
     fail "Required target OpenRC service is missing: $1"
   fi
-  rc-update -s /mnt add "$1" "$2" ||
+  rc-update -r /mnt add "$1" "$2" ||
     fail "Could not enable required target service $1 in $2"
 done
 
