@@ -289,6 +289,10 @@ test -b "$ROOTDEV" ||
 # up to here we know we are a ReadyNAS and should have enough to start
 # potential destructive work like formatting os, installing etc
 
+if [ "$ROOTDEV" != "/dev/md0" ]; then
+  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
+fi
+
 mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
   fail "Could not format the verified OS root array"
 mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
@@ -355,7 +359,7 @@ done
 # create the answers file
 cat - > /root/answers <<-__EOF__
 KEYMAPOPTS=none
-HOSTNAMEOPTS="-n ${MEHOST}"
+HOSTNAMEOPTS="-n NAS"
 DNSOPTS="-d ${MEDOMAIN} ${MEDNSSRV}"
 INTERFACESOPTS="${INTERFACESOPTS}"
 TIMEZONEOPTS="${METIMEZONE}"
