@@ -99,6 +99,7 @@ rc_add networking boot
 mkdir -p "$tmp"/etc/crontabs "$tmp"/etc/local.d \
   "$tmp"/etc/docker "$tmp"/etc/msmtp "$tmp"/etc/conf.d \
   "$tmp"/etc/init.d "$tmp"/usr/local/sbin
+
 makefile root:root 0644 "$tmp"/etc/conf.d/nas-fan-control <<'EOF'
 SENSOR_DRIVER=auto
 HWMON_DEVICE=
@@ -359,6 +360,8 @@ start_pre() {
 }
 EOF
 
+# !!! HINT !!!
+# Setup SMTP connection here
 makefile root:root 0600 "$tmp"/etc/msmtprc <<'EOF'
 defaults
 aliases /etc/aliases
@@ -374,6 +377,8 @@ user REPLACE_WITH_RELAY_USERNAME
 passwordeval "cat /etc/msmtp/relay-password"
 EOF
 
+# !!! HINT !!!
+# Setup Email to send to
 makefile root:root 0644 "$tmp"/etc/aliases <<'EOF'
 root: REPLACE_WITH_EXTERNAL_ALERT_ADDRESS
 EOF
@@ -582,6 +587,7 @@ printf 'Created read-only snapshot: %s\n' "$DEST"
 EOF
 
 mkdir -p "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
+
 makefile root:root 0644 "$tmp"/etc/udev/rules.d/90-rnx-usb.rules <<'EOF'
 ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/rnx-usb-hotplug add %E{DEVNAME}"
 ACTION=="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/rnx-usb-hotplug remove %E{DEVNAME}"
@@ -680,25 +686,23 @@ makefile root:root 0600 "$tmp"/etc/crontabs/root <<'EOF'
 * * * * * /etc/local.d/nas-health-watch
 EOF
 
-# !!! HINT !!!
-# comment to prevent automatic run of converter
-rc_add local boot
-
-# we still need to add acpid, sshd, and the like and add the modules we need
-# seed environment wont need these
-# rc_add swap boot
-# rc_add mdadm-raid boot
-# rc_add acpid default
-# rc_add chronyd default
-# rc_add cronie default
+# common services mainly post seed or seed crash out
+rc_add swap boot
+rc_add mdadm-raid boot
+rc_add acpid default
+rc_add cronie default
 # rc_add samba default
 # rc_add docker default
-# rc_add nftables default
-# rc_add nas-fan-control default
-# rc_add mdadm default
+# rc_add cups default
+# rc_add sane default
+rc_add nftables default
+rc_add nas-fan-control default
+rc_add mdadm default
+rc_add sshd default
 
-# we will inject this start up only on fail in local
-# rc_add sshd default
+# !!! HINT !!!
+# comment to prevent automate run of converter
+rc_add local boot
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown
