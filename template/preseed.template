@@ -93,26 +93,26 @@ modprobe vfat
 mdadm --assemble --scan
 
 # -- check for BTRFS file systems
-# - Step1: get list of file systems
-BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
-
-# - Step2: split in root and data volumes
 #   ROOTFS is the mount for the old ReadyNAS OS
 #   DATAFS is the mounted data volume under /data
 ROOTFS=
 ROOTDEV=
+ROOTCOUNT=0
 DATAFS=
 DATADEV=
+DATACOUNT=0
 
 while read -r LABEL DEV; do
   case $LABEL in
     *root*)
       ROOTFS=$LABEL
       ROOTDEV=$DEV
+      ROOTCOUNT=$((ROOTCOUNT + 1))
       ;;
     *data*)
-      DATAFS="${DATAFS:+$DATAFS }$LABEL"
-      DATADEV="${DATADEV:+$DATADEV }$DEV"
+      DATAFS=$LABEL
+      DATADEV=$DEV
+      DATACOUNT=$((DATACOUNT + 1))
       ;;
     *)
       ;;
@@ -131,14 +131,20 @@ $(btrfs filesystem show |
   ')
 EOF
 
+if [ "$ROOTCOUNT" -gt 1 ]; then
+  fail "Too many roots for safe install"
+fi
+
+if [ "$DATACOUNT" -gt 1 ]; then
+  fail "Too many datas for safe install"
+fi
+
 if test -z "${ROOTFS}"; then
-  echo "No ReadyNAS OS root partition foubnd -> aborting!!"
-  exit 111
+  fail "No ReadyNAS OS root partition foubnd -> aborting!!"
 fi
 
 if test -z "${DATAFS}"; then
-  echo "No data volumes found -> you sure this is a ReadyNAS?"
-  exit 111
+  fail "No data volumes found -> you sure this is a ReadyNAS?"
 fi
 
 # !!!
@@ -157,7 +163,7 @@ mkdir -p /tmp_btrfs
 for DS in ${ROOTFS}; do
   # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
   mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep proc)
+  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep ' proc' || :)
   # if we have a root os subvol, this will be our OSVOL
   if test ! -z "${TSTVOL}"; then
     # remember the OS volume
@@ -169,7 +175,7 @@ done
 for DS in ${DATAFS}; do
   # - get the BTRFS subvolumes
   mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep \.apps`
+  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep '\.apps' || :)
   # if we have a .apps subvol, this will be our OSVOL
   if test ! -z "${TSTVOL}"; then
     # remember the APP volume
@@ -184,8 +190,12 @@ rm -rf /tmp_btrfs
 
 # by now we should have an OS volume
 if test -z "${OSVOL}"; then
-  echo "Unable to find suitable volume for OS -> aborting"
-  exit 111
+  fail "Unable to find suitable volume for OS -> aborting"
+fi
+
+# by now we should have an OS volume
+if test -z "${APPVOL}"; then
+  fail "Unable to find suitable volume for APP -> aborting"
 fi
 
 # dont install if array degraded
@@ -206,10 +216,12 @@ for sys_array in /sys/block/md*; do
 done
 
 # find the original ReadyNAS USB boot drive
-USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
+USBDISK=$(
+    lsblk -dn -o KNAME,MODEL |
+    awk 'toupper($0) ~ /USB DISK/ { print $1; exit }'
+)
 if test -z "${USBDISK}"; then
-  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
-  exit 111
+  fail "No USB boot disk found -> you sure this is a ReadyNAS?"
 fi
 
 # Ensure UUIDs can be retreived, even if the format causes a change the disks should be functional
@@ -241,7 +253,7 @@ mkdir -p /tmp/tmp_os
 mount -t btrfs -o subvolid=5 "$ROOTDEV" /tmp/tmp_os || fail "Unable to mount os to backup"
 
 mkdir -p /tmp/tmp_data
-mount -t btrfs -o subvolid=5 "$DATADEV" /tmp/tmp_data || fail "Unable to mount data to backup"
+mount -t btrfs -o subvolid=5 "LABEL=$APPVOL" /tmp/tmp_data || fail "Unable to mount data to backup"
 
 mkdir -p /tmp/tmp_data/rnos.bak
 
@@ -257,7 +269,8 @@ fi
 
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
   # only backup readynas once
-  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
+  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1 ||
+    fail "Unable to back up existing MBR"
   tar -C /tmp/tmp_boot -cf - . |
     tar -C /tmp/tmp_data/rnos.bak -xf - ||
     fail "Unable to back up existing boot partition"
@@ -271,9 +284,12 @@ umount /tmp/tmp_os
 umount /tmp/tmp_data
 
 if test "$LOGONLY" = "1"; then
-  # log only mode so exit and sit in the live system ready for someone to analyse the tmp log
+  # log only mode so exit and remain in the live system ready for someone to analyse the tmp log enabling sshd etc
   fail "Log-only test mode ended, no destructive progression"
 fi
+
+test -b "$ROOTDEV" ||
+  fail "Root device is not a valid block device: $ROOTDEV"
 
 # up to here we know we are a ReadyNAS and should have enough to start
 # potential destructive work like formatting os, installing etc
@@ -308,16 +324,20 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
 
 # --------------------------------------------------------
 # let's do the easy stuff first
-MEHOST=`cat /mnt/data/rnos.bak/etc/hostname`
-MEDOMAIN=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
+MEHOST=$(cat /mnt/data/rnos.bak/etc/hostname)
+MEDOMAIN=$(awk '$1 == "search" { print $2; exit }' \
+    /mnt/data/rnos.bak/etc/resolv.conf)
 if test -z "${MEDOMAIN}"; then
   MEDOMAIN="localhost.local"
 fi
-MEDNSSRV=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
+MEDNSSRV=$(awk '$1 == "nameserver" && $2 !~ /:/ {
+    print $2
+    exit
+}' /mnt/data/rnos.bak/etc/resolv.conf)
 if test -z "${MEDNSSRV}"; then
   MEDNSSRV="9.9.9.9"
 fi
-METIMEZONE=`cat /mnt/data/rnos.bak/etc/timezone`
+METIMEZONE=$(cat /mnt/data/rnos.bak/etc/timezone)
 if test -z "${METIMEZONE}"; then
   METIMEZONE="UTC"
 fi
@@ -329,7 +349,7 @@ iface lo inet loopback
 
 "
 for IFACE in eth0 eth1; do
-    MEIFACEDFLT="${MEIFACEDFLT}
+    INTERFACESOPTS="${INTERFACESOPTS}
 auto ${IFACE}
 iface ${IFACE} inet dhcp
 
@@ -450,10 +470,9 @@ OSUUID=$(blkid -s UUID -o value "$ROOTDEV") ||
 OSUUID="UUID=\"$OSUUID\""
 
 # kernel doesn't like quoted strings, fstab needs 'em ...
-OSTAB=`echo ${OSUUID} | sed -e 's/"//g'`
+OSTAB=$(printf '%s\n' "$OSUUID" | sed 's/"//g')
 echo "Found $OSTAB for new root partition"
-sed -i -e "s/root=[A-Za-z0-9/=\":-]\+/root=$OSTAB/g" /mnt/boot/extlinux.conf
-sed -i -e "s/ quiet / /g" /mnt/boot/extlinux.conf
+sed -i "s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
 
 APPUUID=$(blkid -s UUID -o value -L "$APPVOL") ||
   fail "Unable to retrieve application filesystem UUID"
