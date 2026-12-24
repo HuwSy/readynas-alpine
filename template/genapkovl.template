@@ -88,21 +88,14 @@ rc_add sysctl boot
 rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
-# rc_add seedrng boot
 rc_add swap boot
 
 # we want our preseed to run & have network while at it
 rc_add networking boot
+
 # !!! HINT !!!
 # comment to prevent automatic run of converter
 rc_add local boot
-rc_add sshd default
-rc_add cronie default
-rc_add nas-fan-control default
-rc_add docker default
-rc_add nftables default
-rc_add mdadm-raid boot
-rc_add mdadm default
 
 mkdir -p "$tmp"/etc/crontabs "$tmp"/etc/local.d \
   "$tmp"/etc/docker "$tmp"/etc/msmtp "$tmp"/etc/conf.d \
@@ -688,12 +681,18 @@ makefile root:root 0600 "$tmp"/etc/crontabs/root <<'EOF'
 * * * * * /etc/local.d/nas-health-watch
 EOF
 
-# we still need to add acpid, sshd, and the like and add
-# the modules we need
+# we still need to add acpid, sshd, and the like and add the modules we need
+# seed environment wont need these
 # rc_add acpid default
 # rc_add chronyd default
 # rc_add cronie default
 # rc_add samba default
+# rc_add sshd default
+# rc_add nas-fan-control default
+# rc_add docker default
+# rc_add nftables default
+# rc_add mdadm-raid boot
+# rc_add mdadm default
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown
