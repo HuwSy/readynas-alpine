@@ -46,7 +46,7 @@ emergency() {
     # Prevent recursive EXIT handling
     trap - EXIT
 
-    # Attempt to restore SSH access
+    # Attempt to restore SSH access into the live environment to allow log reading
     cat > /etc/ssh/sshd_config <<'EOF' || true
 PasswordAuthentication yes
 PermitRootLogin yes
@@ -98,7 +98,7 @@ BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
 
 # - Step2: split in root and data volumes
 #   ROOTFS is the mount for the old ReadyNAS OS
-#   DATAFS is a list for mounted data volumes under /data
+#   DATAFS is the mounted data volume under /data
 ROOTFS=
 ROOTDEV=
 DATAFS=
@@ -110,9 +110,11 @@ while read -r LABEL DEV; do
       ROOTFS=$LABEL
       ROOTDEV=$DEV
       ;;
-    *)
+    *data*)
       DATAFS="${DATAFS:+$DATAFS }$LABEL"
       DATADEV="${DATADEV:+$DATADEV }$DEV"
+      ;;
+    *)
       ;;
   esac
 done <<EOF
@@ -147,7 +149,6 @@ fi
 # !!!
 OSVOL=
 APPVOL=
-ADDMNT=
 LOGONLY=0
 
 # create temporary mount dir for our checks
@@ -157,7 +158,7 @@ for DS in ${ROOTFS}; do
   # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
   mount LABEL=${DS} /tmp_btrfs
   TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep proc)
-  # if we have a .apps subvol, this will be our OSVOL
+  # if we have a root os subvol, this will be our OSVOL
   if test ! -z "${TSTVOL}"; then
     # remember the OS volume
     OSVOL=${DS}
@@ -176,9 +177,6 @@ for DS in ${DATAFS}; do
     if test -f /tmp_btrfs/logonly; then
       LOGONLY=1
     fi
-  else
-    # collect the non-OS volumes here
-    ADDMNT="${ADDMNT:+$ADDMNT }$DS"
   fi
   umount /tmp_btrfs
 done
@@ -234,15 +232,6 @@ echo "boot:${USBDISK}"
 echo "root:${ROOTFS}"
 echo "os:  ${OSVOL} ${OSUUID}"
 echo "app: ${APPVOL} ${APPUUID}"
-for ADD in ${ADDMNT}; do
-  SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
-  SUBUUID=`blkid | grep "\"${ADD}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  if test ! -z "${SUBUUID}"; then
-    echo "oth: ${SUBPATH} ${SUBUUID}"
-  else
-    fail "Unable to get UUID for ${ADD}"
-  fi
-done
 
 # backup the existing boot before progressing
 mkdir -p /tmp/tmp_boot
@@ -302,15 +291,6 @@ mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
   fail "Cannot mount the apps array read-only under /mnt/apps"
 mount -t btrfs -o ro,nologreplay,subvol=/home "$DATADEV" /mnt/home.old ||
   fail "Cannot mount the apps array read-only under /mnt/home.old"
-
-# mount additional volumes if any
-if test ! -z "${ADDMNT}"; then
-  for ADD in ${ADDMNT}; do
-    SUBPATH=`echo ${ADD} | awk -F: '{ print $2}'`
-    mkdir -p /mnt/${SUBPATH}
-    mount -t btrfs -o ro,nologreplay LABEL=${ADD} /mnt/${SUBPATH}
-  done
-fi
 
 # delete old stuff to make some room otherwise we may run into
 # problems on ReadyNAS systems with only 128 MB of boot storage
@@ -504,9 +484,7 @@ rc-update add local boot
 #
 # =========================================================
 
-ROOTFS=btrfs
-BOOTFS=vfat
-FORCE_BOOTFS=1 setup-disk -m sys /mnt ||
+setup-disk -m sys /mnt ||
   fail "setup-disk failed"
 
 # --------------------------------------------------------
@@ -549,14 +527,6 @@ echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 
 # --------------------------------------------------------
 # Find other UUIDs
 ROOTUUID=`blkid | grep "\"${ROOTFS}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-
-for ADD in ${ADDMNT}; do
-  SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
-  SUBUUID=`blkid | grep "\"${ADD}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  if test ! -z "${SUBUUID}"; then
-    echo "${SUBUUID} /${SUBPATH}   btrfs   rw,relatime,space_cache,subvol=/${SUBPATH}        0 2" >>  /mnt/etc/fstab
-  fi
-done
 
 echo "/dev/cdrom    /media/cdrom    iso9660 noauto,ro     0   0" >> /mnt/etc/fstab
 # echo "/dev/usbdisk  /media/cdrom    vfat    noauto        0   0" >> /mnt/etc/fstab
