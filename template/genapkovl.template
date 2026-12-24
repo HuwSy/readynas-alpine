@@ -43,6 +43,10 @@ raid456
 vfat
 nct6775
 it87
+ahci
+usb-storage
+uas
+nvme
 EOF
 
 mkdir -p "$tmp"/etc/network
