@@ -37,15 +37,12 @@ umask 077
 : > "$MIGRATION_LOG" || exit 1
 exec >> "$MIGRATION_LOG" 2>&1
 
-# Emergency recovery handler
-emergency() {
-    rc=$1
-
-    echo "ERROR: Migration failed (exit code $rc)"
-
+fail() {
+    echo "ERROR: $*"
+    
     # Prevent recursive EXIT handling
     trap - EXIT
-
+    
     # Attempt to restore SSH access into the live environment to allow log reading
     cat > /etc/ssh/sshd_config <<'EOF' || true
 PasswordAuthentication yes
@@ -58,17 +55,11 @@ EOF
     rc-update add sshd default || true
     rc-service sshd start || true
 
-    exit "$rc"
-}
-
-fail() {
-    echo "ERROR: $*"
-    trap - EXIT
-    emergency 111
+    exit 111
 }
 
 # Only invoke recovery when exiting unsuccessfully
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then emergency "$rc"; fi' EXIT
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then fail "$rc"; fi' EXIT
 
 # =========================================================
 # 
