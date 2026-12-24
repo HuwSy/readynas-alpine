@@ -85,8 +85,8 @@ mdadm --assemble --scan
 BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
 
 # - Step2: split in root and data volumes
-#   ROOTFS is the mount for the old ReadyNAS OS (/root/rnos_bak)
-#   DATAFS is a list for mounted data volumes under /
+#   ROOTFS is the mount for the old ReadyNAS OS
+#   DATAFS is a list for mounted data volumes under /data
 ROOTFS=
 ROOTDEV=
 DATAFS=
@@ -175,13 +175,6 @@ if test -z "${OSVOL}"; then
   exit 111
 fi
 
-# and it should be mounted
-TSTMNT=`mount | grep /mnt`
-if test -z "$TSTMNT"; then
-  echo "No root volume mounted -> can't continue :-("
-  exit 111
-fi
-
 # dont install if array degraded
 for sys_array in /sys/block/md*; do
   test -r "$sys_array/md/degraded" || continue
@@ -227,23 +220,45 @@ for ADD in ${ADDMNT}; do
   fi
 done
 
-if test -z "${LOGONLY}; then
-  exit 111
-fi
-
 # backup the existing boot before progressing
 mkdir -p /tmp/tmp_boot
 mount "/dev/${USBDISK}1" /mnt/boot || fail "Unable to mount boot to backup"
 
+mkdir -p /tmp/tmp_os
+mount -t btrfs -o subvolid=5 "$OSDEV" /tmp/tmp_os || fail "Unable to mount os to backup"
+
 mkdir -p /tmp/tmp_data
-mount -t btrfs -o subvolid=5 "$DATADEV" /tmp/tmp_data || fail "Unable to mount data to backup boot"
+mount -t btrfs -o subvolid=5 "$DATADEV" /tmp/tmp_data || fail "Unable to mount data to backup"
+
 mkdir -p /tmp/tmp_data/rnos.bak
-tar cf - . -C /mnt/boot | tar -C /tmp/tmp_data/rnos.bak -xf -
-cd - 2>&1 /dev/null
-dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
-cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/
-sync
+
+if test -z /tmp/tmp_data/rnos.bak/etc; then
+  mkdir -p /tmp/tmp_data/rnos.bak/etc/network /tmp/tmp_data/rnos.bak/etc/default
+  # selecive backup of parts used later
+  cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/
+  cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/
+  cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/
+  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/
+  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/
+fi
+
+if test -z /tmp/tmp_data/rnos.bak/readynas.mbr; then
+  # only backup readynas once
+  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
+  tar cf - . -C /mnt/boot | tar -C /tmp/tmp_data/rnos.bak -xf -
+  # keep copy local incase of serial recovery needed
+  cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/
+  sync
+fi
+
+umount /tmp/tmp_boot
+umount /tmp/tmp_os
 umount /tmp/tmp_data
+
+if test -z "${LOGONLY}; then
+  # log only mode so exit and sit in the live system ready for someone to analyse the tmp log
+  fail "Log only test mode ended, no destructive progression"
+fi
 
 # up to here we know we are a ReadyNAS and should have enough to start
 # potential destructive work like formatting os, installing etc
@@ -258,9 +273,9 @@ mount "/dev/${USBDISK}1" /mnt/boot ||
 mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
 mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
-  fail "Cannot mount the apps array read-only under /mnt/data"
-mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
-  fail "Cannot mount the apps array read-only under /mnt/data"
+  fail "Cannot mount the apps array read-only under /mnt/apps"
+mount -t btrfs -o ro,nologreplay,subvol=.home "$DATADEV" /mnt/home.old ||
+  fail "Cannot mount the apps array read-only under /mnt/home.old"
 
 # mount additional volumes if any
 if test ! -z "${ADDMNT}"; then
@@ -273,7 +288,9 @@ fi
 
 # delete old stuff to make some room otherwise we may run into
 # problems on ReadyNAS systems with only 128 MB of boot storage
-rm -f /mnt/boot/*
+find /mnt/boot -mindepth 1 -maxdepth 1 \
+  ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
+  -exec rm -rf -- {} +
 
 # =========================================================
 # 
@@ -285,16 +302,16 @@ rm -f /mnt/boot/*
 
 # --------------------------------------------------------
 # let's do the easy stuff first
-MEHOST=`cat /mnt/rnos_bak/etc/hostname`
-MEDOMAIN=`cat /mnt/rnos_bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
+MEHOST=`cat /mnt/data/rnos.bak/etc/hostname`
+MEDOMAIN=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
 if test -z "${MEDOMAIN}"; then
   MEDOMAIN="localhost.localnet"
 fi
-MEDNSSRV=`cat /mnt/rnos_bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
+MEDNSSRV=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
 if test -z "${MEDNSSRV}"; then
   MEDNSSRV="9.9.9.9"
 fi
-METIMEZONE=`cat /mnt/rnos_bak/etc/timezone`
+METIMEZONE=`cat /mnt/data/rnos.bak/etc/timezone`
 if test -z "${METIMEZONE}"; then
   METIMEZONE="UTC"
 fi
@@ -314,12 +331,12 @@ iface ${IFACE} inet dhcp
 done
 
 # - let's see whether we have a config first
-if test ! -f /mnt/rnos_bak/etc/network/interfaces; then
+if test ! -f /mnt/data/rnos.bak/etc/network/interfaces; then
   # most likely a DHCP setup
   INTERFACESOPTS=${MEIFACEDFLT}
 else
   # get the original from the ReadyNAS
-  RNIFACES=`cat /mnt/rnos_bak/etc/network/interfaces`
+  RNIFACES=`cat /mnt/data/rnos.bak/etc/network/interfaces`
   if test -z "${RNIFACES}"; then
     # if empty run with the defaults
     INTERFACESOPTS=${MEIFACEDFLT}
@@ -355,7 +372,7 @@ SSHDOPTS="-c openssh"
 USEROPTS="-a -g \"audio video netdev\" admin"
 NTPOPTS="-c chrony"
 # since we're using setup-disk /mnt
-DISKOPTS="-z --please-dont-do-anything"
+DISKOPTS="none"
 __EOF__
 
 # --------------------------------------------------------
@@ -391,7 +408,7 @@ sync
 
 # --------------------------------------------------------
 # source the ReadyNAS setup
-. /mnt/rnos_bak/etc/default/services
+. /mnt/data/rnos.bak/etc/default/services
 
 if test "${NFS}" = "1"; then
   rc-update add nfs || true
@@ -447,7 +464,8 @@ done
 # Note: use '#' as separator since CUPSALLOW contains '/'
 sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
 adduser root lpadmin
-rc-update add cupsd default
+# setup but not running by default
+# rc-update add cupsd default
 
 # force ssh running
 rc-update add ssh default
@@ -494,9 +512,6 @@ echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 
 # --------------------------------------------------------
 # Find other UUIDs
 ROOTUUID=`blkid | grep "\"${ROOTFS}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test ! -z "${ROOTUUID}"; then
-  echo "${ROOTUUID}   /rnos_bak   btrfs   rw,relatime,space_cache,subvol=/        0 2" >>  /mnt/etc/fstab
-fi
 
 for ADD in ${ADDMNT}; do
   SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
