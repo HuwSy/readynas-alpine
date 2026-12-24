@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# Headless install of Alpine 3.25 from the live environment into ReadyNAS
+
 # --------------------------------------------------------
 # Check if we're on a freshly converted system
 
@@ -9,7 +11,7 @@ if test -f /boot/.readynas_converted; then
   rm -f /boot/.readynas_converted
 
   # fix some symlinks
-  ln -s home homes
+  ln -s /home /homes
 
   # finally delete ourselves
   rm -f /etc/local.d/preseed.start
@@ -176,7 +178,7 @@ for DS in ${DATAFS}; do
     fi
   else
     # collect the non-OS volumes here
-    ADDMNT="${ADDMNT}${DS}"
+    ADDMNT="${ADDMNT:+$ADDMNT }$DS"
   fi
   umount /tmp_btrfs
 done
@@ -267,7 +269,7 @@ fi
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
   # only backup readynas once
   dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
-  tar -C /mnt/boot -cf - . |
+  tar -C /tmp/tmp_boot -cf - . |
     tar -C /tmp/tmp_data/rnos.bak -xf - ||
     fail "Unable to back up existing boot partition"
   # keep copy local incase of serial recovery needed
@@ -385,23 +387,26 @@ fi
 # --------------------------------------------------------
 # create the answers file
 cat - > /root/answers <<-__EOF__
-KEYMAPOPTS="%KEYMAP% %KEYMAP%"
+KEYMAPOPTS=none
 HOSTNAMEOPTS="-n ${MEHOST}"
 DNSOPTS="-d ${MEDOMAIN} ${MEDNSSRV}"
 INTERFACESOPTS="${INTERFACESOPTS}"
-TIMEZONEOPTS="-z ${METIMEZONE}"
+TIMEZONEOPTS="${METIMEZONE}"
 PROXYOPTS=none
-APKREPOSOPTS="-c -1"
-SSHDOPTS="-c openssh"
-USEROPTS="-a -g \"audio video netdev\" admin"
-NTPOPTS="-c chrony"
+APKREPOSOPTS="-1"
+SSHDOPTS=openssh
+USEROPTS="-a -g audio,video,netdev admin"
+NTPOPTS=chrony
+LBUOPTS=none
+APKCACHEOPTS=none
 # since we're using setup-disk /mnt
 DISKOPTS="none"
 __EOF__
 
 # --------------------------------------------------------
 # Now run basic setup and fail for disk configuration
-setup-alpine -e -f /root/answers
+setup-alpine -e -f /root/answers ||
+    fail "setup-alpine failed"
 
 # ==
 # Optional additional stuff here, like
@@ -488,7 +493,7 @@ adduser root lpadmin
 # rc-update add cupsd default
 
 # force ssh running before install so its copied over
-rc-update add ssh default
+rc-update add sshd default
 
 # make damn sure we run on first boot after alpine install
 rc-update add local boot
@@ -499,19 +504,31 @@ rc-update add local boot
 #
 # =========================================================
 
-setup-disk /mnt
+ROOTFS=btrfs
+BOOTFS=vfat
+FORCE_BOOTFS=1 setup-disk -m sys /mnt ||
+  fail "setup-disk failed"
 
 # --------------------------------------------------------
 # Fix root= in /boot/extlinux.conf to use UUID instead
 # - run blkid to get UUID of $OSVOL
-OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+OSUUID=$(blkid -s UUID -o value "$ROOTDEV") ||
+  fail "Unable to retrieve new root UUID"
+[ -n "$OSUUID" ] ||
+  fail "New root filesystem has no UUID"
+OSUUID="UUID=\"$OSUUID\""
+
 # kernel doesn't like quoted strings, fstab needs 'em ...
 OSTAB=`echo ${OSUUID} | sed -e 's/"//g'`
 echo "Found $OSTAB for new root partition"
 sed -i -e "s/root=[A-Za-z0-9/=\":-]\+/root=$OSTAB/g" /mnt/boot/extlinux.conf
 sed -i -e "s/ quiet / /g" /mnt/boot/extlinux.conf
 
-APPUUID=`blkid | grep "\"${APPVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+APPUUID=$(blkid -s UUID -o value -L "$APPVOL") ||
+  fail "Unable to retrieve application filesystem UUID"
+[ -n "$APPUUID" ] ||
+  fail "Application filesystem has no UUID"
+APPUUID="UUID=\"$APPUUID\""
 
 # --------------------------------------------------------
 # Fix /etc/fstab for new system
@@ -523,11 +540,9 @@ echo "${APPUUID}   /home.old   btrfs   rw,relatime,space_cache,subvol=/home    0
 # --------------------------------------------------------
 # mount the boot disk
 USBUUID=$(blkid -s UUID -o value "/dev/${USBDISK}1") ||
-    fail "Unable to retrieve USB UUID"
-
+  fail "Unable to retrieve USB UUID"
 [ -n "$USBUUID" ] ||
-    fail "USB partition has no UUID"
-
+  fail "USB partition has no UUID"
 USBUUID="UUID=\"$USBUUID\""
 echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
 
