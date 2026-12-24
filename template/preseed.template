@@ -50,7 +50,7 @@ KbdInteractiveAuthentication no
 EOF || true
   apk update || true
   apk add openssh || true
-  rc-update add sshd || true
+  rc-update add sshd default || true
   rc-service sshd start || true
   
   exit 111
@@ -93,15 +93,18 @@ DATAFS=
 DATADEV=
 
 while read -r LABEL DEV; do
-  if [[ $LABEL == *root* ]]; then
-    ROOTFS=$LABEL
-    ROOTDEV=$DEV
-  else
-    DATAFS+="${DATAFS:+ }$LABEL"
-    DATADEV+="${DATADEV:+ }$DEV"
-  fi
-done < <(
-  btrfs filesystem show |
+  case $LABEL in
+    *root*)
+      ROOTFS=$LABEL
+      ROOTDEV=$DEV
+      ;;
+    *)
+      DATAFS="${DATAFS:+$DATAFS }$LABEL"
+      DATADEV="${DATADEV:+$DATADEV }$DEV"
+      ;;
+  esac
+done <<EOF
+$(btrfs filesystem show |
   awk '
     /Label:/ {
       label = $2
@@ -111,8 +114,8 @@ done < <(
     /path / {
       print label, $NF
     }
-  '
-)
+  ')
+EOF
 
 if test -z "${ROOTFS}"; then
   echo "No ReadyNAS OS root partition foubnd -> aborting!!"
@@ -141,7 +144,7 @@ mkdir -p /tmp_btrfs
 for DS in ${ROOTFS}; do
   # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
   mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep proc
+  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep proc)
   # if we have a .apps subvol, this will be our OSVOL
   if test ! -z "${TSTVOL}"; then
     # remember the OS volume
@@ -163,7 +166,7 @@ for DS in ${DATAFS}; do
     fi
   else
     # collect the non-OS volumes here
-    ADDMNT="${ADDMNT}${DS} "
+    ADDMNT="${ADDMNT}${DS};"
   fi
   umount /tmp_btrfs
 done
@@ -222,17 +225,17 @@ done
 
 # backup the existing boot before progressing
 mkdir -p /tmp/tmp_boot
-mount "/dev/${USBDISK}1" /mnt/boot || fail "Unable to mount boot to backup"
+mount "/dev/${USBDISK}1" /tmp/tmp_boot || fail "Unable to mount boot to backup"
 
 mkdir -p /tmp/tmp_os
-mount -t btrfs -o subvolid=5 "$OSDEV" /tmp/tmp_os || fail "Unable to mount os to backup"
+mount -t btrfs -o subvolid=5 "$ROOTDEV" /tmp/tmp_os || fail "Unable to mount os to backup"
 
 mkdir -p /tmp/tmp_data
 mount -t btrfs -o subvolid=5 "$DATADEV" /tmp/tmp_data || fail "Unable to mount data to backup"
 
 mkdir -p /tmp/tmp_data/rnos.bak
 
-if test -z /tmp/tmp_data/rnos.bak/etc; then
+if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   mkdir -p /tmp/tmp_data/rnos.bak/etc/network /tmp/tmp_data/rnos.bak/etc/default
   # selecive backup of parts used later
   cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/
@@ -242,7 +245,7 @@ if test -z /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/
 fi
 
-if test -z /tmp/tmp_data/rnos.bak/readynas.mbr; then
+if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
   # only backup readynas once
   dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
   tar cf - . -C /mnt/boot | tar -C /tmp/tmp_data/rnos.bak -xf -
@@ -255,9 +258,9 @@ umount /tmp/tmp_boot
 umount /tmp/tmp_os
 umount /tmp/tmp_data
 
-if test -z "${LOGONLY}; then
+if test "$LOGONLY" = "1"; then
   # log only mode so exit and sit in the live system ready for someone to analyse the tmp log
-  fail "Log only test mode ended, no destructive progression"
+  fail "Log-only test mode ended, no destructive progression"
 fi
 
 # up to here we know we are a ReadyNAS and should have enough to start
@@ -274,7 +277,7 @@ mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
 mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
   fail "Cannot mount the apps array read-only under /mnt/apps"
-mount -t btrfs -o ro,nologreplay,subvol=.home "$DATADEV" /mnt/home.old ||
+mount -t btrfs -o ro,nologreplay,subvol=/home "$DATADEV" /mnt/home.old ||
   fail "Cannot mount the apps array read-only under /mnt/home.old"
 
 # mount additional volumes if any
@@ -346,7 +349,7 @@ iface lo inet loopback
 
 "
     # find the configured interfaces
-    RNIFS=`cat ${RNIFACES} | awk '/^iface/ { print $2 }'`
+    RNIFS=$(printf '%s\n' "$RNIFACES" | awk '/^iface/ { print $2 }')
     for RNIF in ${RNIFS}; do
       INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
 "
