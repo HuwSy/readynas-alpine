@@ -133,6 +133,7 @@ fi
 OSVOL=
 APPVOL=
 ADDMNT=
+LOGONLY=0
 
 # create temporary mount dir for our checks
 mkdir -p /tmp_btrfs
@@ -157,6 +158,9 @@ for DS in ${DATAFS}; do
   if test ! -z "${TSTVOL}"; then
     # remember the APP volume
     APPVOL=${DS}
+    if test -f /tmp_btrfs/logonly; then
+      LOGONLY=1
+    fi
   else
     # collect the non-OS volumes here
     ADDMNT="${ADDMNT}${DS} "
@@ -195,12 +199,21 @@ for sys_array in /sys/block/md*; do
     fail "$device is busy syncing/checking; refusing to install"
 done
 
-# Ensure UUIDs can be retreived
+# find the original ReadyNAS USB boot drive
+USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
+if test -z "${USBDISK}"; then
+  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
+  exit 111
+fi
+
+# Ensure UUIDs can be retreived, even if the format causes a change the disks should be functional
 OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
   || fail "OS UUID Fail"
 APPUUID=`blkid | grep "\"${APPVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
   || fail "APP UUID Fail"
 
+# last outputs before any destruction
+echo "boot:${USBDISK}"
 echo "root:${ROOTFS}"
 echo "os:  ${OSVOL} ${OSUUID}"
 echo "app: ${APPVOL} ${APPUUID}"
@@ -214,10 +227,7 @@ for ADD in ${ADDMNT}; do
   fi
 done
 
-# -- find the original ReadyNAS USB boot drive
-USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
-if test -z "${USBDISK}"; then
-  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
+if test -z "${LOGONLY}; then
   exit 111
 fi
 
@@ -229,9 +239,9 @@ mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
 mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
   fail "Could not mount the new Btrfs root at /mnt"
 mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATA_DEVICE" /mnt/data ||
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
-mount "$BOOT_PARTITION" /mnt/boot ||
+mount "$USBDISK" /mnt/boot ||
   fail "Cannot mount the internal USB boot partition at /mnt/boot"
 
 
