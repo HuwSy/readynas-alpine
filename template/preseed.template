@@ -514,6 +514,9 @@ if test -z "${SSHPW}"; then
   sed -i -e 's/\(#PermitRootLogin.*\)/\1\nPermitRootLogin yes/g' /mnt/etc/ssh/sshd_config
 fi
 
+# specific to booted os
+apk --root /mnt add eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc
+
 # =========================================================
 # 
 # Part 5: clean up
