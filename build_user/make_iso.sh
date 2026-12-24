@@ -1,5 +1,4 @@
 #!/bin/sh
-set -e
 
 # Original script:  Michal Jirků, https://wejn.org/2022/04/alpinelinux-unattended-install/
 # Adapted for ReadyNAS migration: Stefan Rubner <stefan@whocares.de>
@@ -24,6 +23,7 @@ set -e
 # find our current dir
 MEDIR=`pwd`
 export MEBUILDROOT=${MEDIR}
+
 ALPINE_RELEASE=3.25
 APORTS_BRANCH="${ALPINE_RELEASE}-stable"
 
@@ -57,10 +57,14 @@ else
     https://gitlab.alpinelinux.org/alpine/aports.git aports
 fi
 
-# Patch the checked-out aports scripts only after the repository exists.
+# remove wireless-regdb 
 sed -i 's/wireless-regdb//g' aports/scripts/mkimg.base.sh
+
+# make the iso more chatty
 sed -i 's/ quiet/ video=800x600@60/g' aports/scripts/mkimg.base.sh
 sed -i 's/ quiet/ video=800x600@60/g' aports/scripts/mkimg.standard.sh
+
+# enable serial console
 if test ! -f aports/scripts/serial_console; then
   sed -i 's/\(esac\)/\t*)\n\t\t\tkernel_cmdline="console=tty0 console=ttyS0,115200"\n\t\t\t;;\n\t\1/' aports/scripts/mkimg.standard.sh
   touch aports/scripts/serial_console
@@ -92,14 +96,13 @@ export PROFILENAME="rnos6"
 # it work is the `apkovl=`. This is the script that configures most of the
 # iso creation and allows you to control precooked packages and stuff.
 
-# Keep the base image focused on the RN516 server use case. Printing/scanning
-# packages can be added later with apk when needed.
-APKS="btrfs-progs ca-certificates cloud-utils-growpart coreutils cronie cronie-openrc"
-APKS="${APKS} docker docker-openrc dosfstools exfatprogs gawk hdparm iptables jq"
+# apks to bake into the ISO
+APKS="avahi btrfs-progs ca-certificates cloud-utils-growpart coreutils cups cups-filters curl cronie cronie-openrc"
+APKS="${APKS} docker docker-openrc dosfstools epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
 APKS="${APKS} lm-sensors lvm2"
-APKS="${APKS} lm-sensors-fancontrol mdadm mdadm-openrc msmtp nftables ntfs-3g"
-APKS="${APKS} nftables-openrc nvme-cli openssh parted quota-tools shadow"
-APKS="${APKS} smartmontools util-linux"
+APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
+APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
+APKS="${APKS} smartmontools util-linux vim"
 
 # actual generation of the script from template
 sed -e "s/%PROFILENAME%/${PROFILENAME}/g;s/%APKS%/${APKS}/g" \
@@ -130,7 +133,7 @@ export TMPDIR=${MEDIR}/iso_tmp
 cd ${MEDIR}/aports/scripts/
 
 # build different isos for different Keymaps
-KEYMAPS="de us"
+KEYMAPS="gb de us"
 for MAP in ${KEYMAPS}; do
   export KEYMAP=${MAP}
 
