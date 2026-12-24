@@ -1,37 +1,49 @@
 #!/bin/sh
-set -e
 
-# Remove the one-shot conversion hook on first boot. Account migration is
-# performed from the mounted root array; data ownership is unchanged.
+# --------------------------------------------------------
+# Check if we're on a freshly converted system
+
 if test -f /boot/.readynas_converted; then
+  # remove ReadyNAS conversion tools
   rc-update del local boot
-  rm -f /boot/.readynas_converted /etc/local.d/preseed.start
-  exit 0
+  rm -f /boot/.readynas_converted
+
+  # fix some symlinks
+  ln -s home homes
+
+  # finally delete ourselves
+  rm -f /etc/local.d/preseed.start
+
+  # change owner of /var/lib/rpcbind/*
+  chown -R rpc:rpc /var/lib/rpcbind/.
+
+  # and update from package repository
+  apk upgrade
+
+  exit
 fi
+
+# =========================================================
+# 
+# Part 0: Logging and crash
+#
+# =========================================================
 
 MIGRATION_LOG=/tmp/rnx-alpine-migration.log
 
-# Keep the previous boot's log for diagnostics.
-if test -f "$MIGRATION_LOG" && test ! -L "$MIGRATION_LOG"; then
-  mv -f "$MIGRATION_LOG" "$MIGRATION_LOG.1"
-fi
-
-# Start logging immediately. All subsequent stdout and stderr,
-# including command output, goes directly into the live log.
+# Start logging immediately. All subsequent stdout and stderr, including
+# command output, goes directly into the live log for ssh recovery.
 umask 077
 : > "$MIGRATION_LOG" || exit 1
 exec >> "$MIGRATION_LOG" 2>&1
 
-log() {
-  printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$*"
-}
+# on fail drop out and try to give sshd
 
 fail() {
   message="ERROR: $*"
-  log "$message"
-  logger -t rnx-alpine "$message" 2>/dev/null || :
+  
   # try to get live sshd to start and be accessible by default rc
-  cat >> "/etc/ssh/sshd_config" <<'EOF'
+  cat > "/etc/ssh/sshd_config" <<'EOF'
 PasswordAuthentication yes
 PermitRootLogin yes
 KbdInteractiveAuthentication no
@@ -40,50 +52,11 @@ EOF || true
   apk add openssh || true
   rc-update add sshd || true
   rc-service sshd start || true
-  # finish best endevors
+  
   exit 111
 }
 
-log "================================================="
-log "RNX Alpine migration started"
-log "================================================="
-log "Logging to $MIGRATION_LOG"
-log "Shell: $0"
-log "Hostname: $(hostname 2>/dev/null || echo unknown)"
-log "================================================="
-
-cleanup() {
-  status=$?
-  trap - EXIT
-  if test "$status" -ne 0 && test ! -L "$MIGRATION_LOG"; then
-    message="ERROR: Migration stopped unexpectedly with status $status"
-    printf '%s\n' "$message" >&2
-    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
-      >> "$MIGRATION_LOG" || :
-    logger -t rnx-alpine "$message" 2>/dev/null || :
-  fi
-  for check_mount in /tmp/rnx-root-check /tmp/rnx-data-check; do
-    if awk -v mountpoint="$check_mount" '$2 == mountpoint { found=1 } END { exit !found }' \
-      /proc/mounts; then
-      mount -o remount,ro "$check_mount" ||
-        echo "ERROR: could not remount $check_mount read-only" >&2
-    fi
-  done
-  for sys_array in /sys/block/md*; do
-    test -r "$sys_array/md/degraded" || continue
-    device="/dev/${sys_array##*/}"
-    if test "$device" = "${ROOT_DEVICE:-}" &&
-       test "${ROOT_WRITABLE:-0}" = 1; then
-      continue
-    fi
-    blockdev --setro "$device" ||
-      echo "ERROR: could not set $device read-only" >&2
-  done
-  exit "$status"
-}
-
-ROOT_WRITABLE=0
-trap cleanup EXIT
+trap fail EXIT
 
 # =========================================================
 # 
@@ -92,40 +65,120 @@ trap cleanup EXIT
 #
 # =========================================================
 
-# Identify arrays by their filesystem contents, never by md device number.
-echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/main" >> /etc/apk/repositories 
-echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/community" >> /etc/apk/repositories 
-
+# --------------------------------------------------------
+# Enable community repository
+sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
 apk update
-BASE_PACKAGES="btrfs-progs ca-certificates coreutils \
-  e2fsprogs \
-  gawk lvm2 mdadm mdadm-openrc \
-  msmtp openssh \
-  shadow util-linux"
-TARGET_PACKAGES="eudev eudev-openrc mdadm-udev udev-init-scripts \
-  udev-init-scripts-openrc cloud-utils-growpart cronie cronie-openrc \
-  docker docker-openrc dosfstools exfatprogs hdparm iptables jq lm-sensors \
-  lm-sensors-fancontrol nftables nftables-openrc ntfs-3g nvme-cli parted \
-  quota-tools smartmontools"
-apk add $BASE_PACKAGES
 
-for module in btrfs raid0 raid1 raid10 raid456 vfat; do
-  modprobe "$module" || fail "Required kernel module unavailable: $module"
-done
-for module in ahci usb-storage uas nvme nct6775 it87; do
-  if ! modprobe "$module"; then
-    echo "WARNING: optional hardware module unavailable: $module" >&2
+modprobe btrfs
+modprobe raid0
+modprobe raid1
+modprobe raid10
+modprobe raid456
+modprobe vfat
+
+# -- assemble raid arrays
+mdadm --assemble --scan
+
+# -- check for BTRFS file systems
+# - Step1: get list of file systems
+BTRFSFS=`btrfs filesystem show | awk -F\' '/^Label:/ { print $2 }'`
+
+# - Step2: split in root and data volumes
+#   ROOTFS is the mount for the old ReadyNAS OS (/root/rnos_bak)
+#   DATAFS is a list for mounted data volumes under /
+ROOTFS=
+ROOTDEV=
+DATAFS=
+DATADEV=
+
+while read -r LABEL DEV; do
+  if [[ $LABEL == *root* ]]; then
+    ROOTFS=$LABEL
+    ROOTDEV=$DEV
+  else
+    DATAFS+="${DATAFS:+ }$LABEL"
+    DATADEV+="${DATADEV:+ }$DEV"
   fi
+done < <(
+  btrfs filesystem show |
+  awk '
+    /Label:/ {
+      label = $2
+      gsub(/\047/, "", label)
+      next
+    }
+    /path / {
+      print label, $NF
+    }
+  '
+)
+
+if test -z "${ROOTFS}"; then
+  echo "No ReadyNAS OS root partition foubnd -> aborting!!"
+  exit 111
+fi
+
+if test -z "${DATAFS}"; then
+  echo "No data volumes found -> you sure this is a ReadyNAS?"
+  exit 111
+fi
+
+# !!!
+# If we have more than one data partition, on which one do we place the
+# OS stuff? For now we just use the first one we find that has a '.apps'
+# subvolume and thus has to be the first one created when installing the
+# ReadyNAS for the first time.
+# !!!
+OSVOL=
+APPVOL=
+ADDMNT=
+
+# create temporary mount dir for our checks
+mkdir -p /tmp_btrfs
+
+for DS in ${ROOTFS}; do
+  # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
+  mount LABEL=${DS} /tmp_btrfs
+  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep proc
+  # if we have a .apps subvol, this will be our OSVOL
+  if test ! -z "${TSTVOL}"; then
+    # remember the OS volume
+    OSVOL=${DS}
+  fi
+  umount /tmp_btrfs
 done
 
-ROOT_DEVICE=
-DATA_DEVICE=
-mdadm --assemble --readonly --scan ||
-  fail "Could not assemble the existing md arrays read-only"
-test ! -d /sys/firmware/efi ||
-  fail "This migration supports the ReadyNAS legacy BIOS boot path only"
-MD_ARRAYS=/tmp/rnx-md-arrays
-: > "$MD_ARRAYS"
+for DS in ${DATAFS}; do
+  # - get the BTRFS subvolumes
+  mount LABEL=${DS} /tmp_btrfs
+  TSTVOL=`btrfs subvolume list /tmp_btrfs | grep \.apps`
+  # if we have a .apps subvol, this will be our OSVOL
+  if test ! -z "${TSTVOL}"; then
+    # remember the APP volume
+    APPVOL=${DS}
+  else
+    # collect the non-OS volumes here
+    ADDMNT="${ADDMNT}${DS} "
+  fi
+  umount /tmp_btrfs
+done
+rm -rf /tmp_btrfs
+
+# by now we should have an OS volume
+if test -z "${OSVOL}"; then
+  echo "Unable to find suitable volume for OS -> aborting"
+  exit 111
+fi
+
+# and it should be mounted
+TSTMNT=`mount | grep /mnt`
+if test -z "$TSTMNT"; then
+  echo "No root volume mounted -> can't continue :-("
+  exit 111
+fi
+
+# dont install if array degraded
 for sys_array in /sys/block/md*; do
   test -r "$sys_array/md/degraded" || continue
   device="/dev/${sys_array##*/}"
@@ -140,132 +193,97 @@ for sys_array in /sys/block/md*; do
     fail "Cannot read RAID sync state for $device"
   test "$sync_action" = idle ||
     fail "$device is busy syncing/checking; refusing to install"
-  blockdev --setro "$device" ||
-    fail "Cannot protect $device from writes during preflight"
-  printf '%s\n' "$device" >> "$MD_ARRAYS"
 done
-for device in $(cat "$MD_ARRAYS"); do
-  test "$(blkid -s TYPE -o value "$device")" = btrfs || continue
-  IDENTIFY_CHECK="/tmp/rnx-identify-${device##*/}"
-  mkdir -p "$IDENTIFY_CHECK"
-  mount -t btrfs -o ro,nologreplay,subvolid=5 "$device" "$IDENTIFY_CHECK" ||
-    fail "$device failed its read-only Btrfs identification mount"
 
-  if test -r "$IDENTIFY_CHECK/etc/passwd" -a \
-     -r "$IDENTIFY_CHECK/etc/group" -a \
-     -r "$IDENTIFY_CHECK/etc/shadow" -a \
-     -r "$IDENTIFY_CHECK/etc/fstab" -a \
-     -r "$IDENTIFY_CHECK/etc/hostname"; then
-    test -z "$ROOT_DEVICE" ||
-      fail "More than one array looks like the existing OS root"
-    ROOT_DEVICE=$device
-  fi
-  if test -d "$IDENTIFY_CHECK/.apps" -a \
-     -d "$IDENTIFY_CHECK/home"; then
-    test -z "$DATA_DEVICE" ||
-      fail "More than one array contains the expected data layout"
-    DATA_DEVICE=$device
-  fi
+# Ensure UUIDs can be retreived
+OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+  || fail "OS UUID Fail"
+APPUUID=`blkid | grep "\"${APPVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+  || fail "APP UUID Fail"
 
-  umount "$IDENTIFY_CHECK" ||
-    fail "Could not release identification mount for $device"
-  rmdir "$IDENTIFY_CHECK"
-done
-test -n "$ROOT_DEVICE" ||
-  fail "Could not identify the old OS root array by its account files"
-test -n "$DATA_DEVICE" ||
-  fail "Could not identify the data array by its .apps and home directories"
-test "$ROOT_DEVICE" != "$DATA_DEVICE" ||
-  fail "The OS root and data layouts unexpectedly identify the same array"
-ROOT_FS_UUID=$(blkid -s UUID -o value "$ROOT_DEVICE") ||
-  fail "Cannot read the identified root filesystem UUID"
-ROOT_FS_LABEL=$(blkid -s LABEL -o value "$ROOT_DEVICE" 2>/dev/null || :)
-test -n "$ROOT_FS_UUID" ||
-  fail "The identified root filesystem has no UUID"
-
-ROOT_CHECK=/tmp/rnx-root-check
-DATA_CHECK=/tmp/rnx-data-check
-mkdir -p "$ROOT_CHECK" "$DATA_CHECK"
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$ROOT_DEVICE" "$ROOT_CHECK" ||
-  fail "The identified root failed its read-only Btrfs mount test"
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATA_DEVICE" "$DATA_CHECK" ||
-  fail "The identified data array failed its read-only Btrfs mount test"
-test -r "$ROOT_CHECK/etc/passwd" -a -r "$ROOT_CHECK/etc/group" ||
-  fail "The identified root does not contain readable system account files"
-test -r "$ROOT_CHECK/etc/shadow" ||
-  fail "The identified root does not contain readable password hashes"
-test -d "$DATA_CHECK/.apps" -a -d "$DATA_CHECK/home" ||
-  fail "The identified data array is missing .apps or home"
-btrfs subvolume list "$DATA_CHECK" >/tmp/rnx-subvolumes ||
-  fail "Cannot enumerate data-array subvolumes"
-ROOT_FSTAB_MATCHES=0
-ROOT_FSTAB_ENTRIES=0
-while read -r source mountpoint fstype options dump pass remainder; do
-  case "$source" in ''|\#*) continue ;; esac
-  test "$mountpoint" = / || continue
-  ROOT_FSTAB_ENTRIES=$((ROOT_FSTAB_ENTRIES + 1))
-  source_matches=0
-  case "$source" in
-    "$ROOT_DEVICE") source_matches=1 ;;
-    "UUID=$ROOT_FS_UUID") source_matches=1 ;;
-    "LABEL=$ROOT_FS_LABEL")
-      test -n "$ROOT_FS_LABEL" && source_matches=1
-      ;;
-    /dev/*)
-      source_real=$(readlink -f "$source" 2>/dev/null || :)
-      test "$source_real" = "$ROOT_DEVICE" && source_matches=1
-      ;;
-  esac
-  test "$source_matches" = 1 || continue
-  test "$fstype" = auto -o "$fstype" = btrfs ||
-    fail "The identified root fstab entry is not Btrfs"
-  ROOT_FSTAB_MATCHES=$((ROOT_FSTAB_MATCHES + 1))
-done < "$ROOT_CHECK/etc/fstab"
-test "$ROOT_FSTAB_ENTRIES" -le 1 ||
-  fail "The identified OS root has more than one / mapping in its fstab"
-if test "$ROOT_FSTAB_ENTRIES" = 1; then
-  test "$ROOT_FSTAB_MATCHES" = 1 ||
-    fail "The fstab / entry identifies a different filesystem than the detected OS root"
-fi
-
-# All source-state inspection is against the mounted md root, never the USB
-# installer root. Alpine uses OpenRC runlevel links; ReadyNAS uses systemd
-# wants/requires links.
-if test -f "$ROOT_CHECK/etc/alpine-release" &&
-   test -f "$ROOT_CHECK/etc/apk/world"; then
-  SOURCE_OS=alpine
-else
-  SOURCE_OS=readynas
-fi
-
-old_systemd_unit_enabled() {
-  unit=$1
-  unit_dir="$ROOT_CHECK/etc/systemd/system"
-  test -d "$unit_dir" || return 1
-  find "$unit_dir" -type l -name "$unit" -print 2>/dev/null |
-    grep -Eq '/[^/]+\.(wants|requires)/[^/]+$'
-}
-
-old_openrc_service_enabled() {
-  service=$1
-  runlevels="$ROOT_CHECK/etc/runlevels"
-  test -d "$runlevels" || return 1
-  find "$runlevels" -type l -name "$service" -print -quit 2>/dev/null |
-    grep -q .
-}
-
-old_service_enabled() {
-  if test "$SOURCE_OS" = alpine; then
-    for service in "$@"; do
-      if old_openrc_service_enabled "$service"; then return 0; fi
-    done
+echo "root:${ROOTFS}"
+echo "os:  ${OSVOL} ${OSUUID}"
+echo "app: ${APPVOL} ${APPUUID}"
+for ADD in ${ADDMNT}; do
+  SUBPATH=`echo ${ADD} | awk -F: '{ print $2 }'`
+  SUBUUID=`blkid | grep "\"${ADD}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
+  if test ! -z "${SUBUUID}"; then
+    echo "oth: ${SUBPATH} ${SUBUUID}"
   else
-    for unit in "$@"; do
-      if old_systemd_unit_enabled "$unit"; then return 0; fi
-    done
+    fail "Unable to get UUID for ${ADD}"
   fi
-  return 1
-}
+done
+
+# -- find the original ReadyNAS USB boot drive
+USBDISK=`lsblk -io KNAME,MODEL | grep "USB DISK" | awk '{ print $1 }'`
+if test -z "${USBDISK}"; then
+  echo "No USB boot disk found -> you sure this is a ReadyNAS?"
+  exit 111
+fi
+
+# up to here we know we are a ReadyNAS and should have enough to start
+# potential destructive work like formatting os, installing etc
+
+mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
+  fail "Could not format the verified OS root array"
+mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
+  fail "Could not mount the new Btrfs root at /mnt"
+mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATA_DEVICE" /mnt/data ||
+  fail "Cannot mount the data array read-only under /mnt/data"
+mount "$BOOT_PARTITION" /mnt/boot ||
+  fail "Cannot mount the internal USB boot partition at /mnt/boot"
+
+
+
+
+    # mount it to /mnt for setup-disks
+    mount LABEL=${DS} /mnt
+    mkdir -p /mnt/data
+    # mount it to /mnt for setup-disks
+    mount LABEL=${DS} /mnt/data
+# mount app volume
+if test ! -d /mnt/apps; then
+  mkdir /mnt/apps
+fi
+mount LABEL=${OSVOL} -o subvol=.apps /mnt/apps
+
+# mount additional volumes if any
+if test ! -z "${ADDMNT}"; then
+  for ADD in ${ADDMNT}; do
+    SUBPATH=`echo ${ADD} | awk -F: '{ print $2}'`
+    mkdir -p /mnt/${SUBPATH}
+    mount LABEL=${ADD} /mnt/${SUBPATH}
+  done
+fi
+
+# mount the boot disk so we can use it
+mkdir -p /mnt/boot
+mount /dev/${USBDISK}1 /mnt/boot
+
+# create a backup
+mkdir -p /mnt/data/rnos.bak
+tar cf - . -C /mnt/boot | tar -C /mnt/data/rnos.bak -xf -
+cd - 2>&1 /dev/null
+# make a backup copy of the original MBR
+dd if=/dev/${USBDISK} of=/mnt/data/rnos.bak/readynas.mbr bs=446 count=1
+
+# delete old stuff to make some room otherwise we may run into
+# problems on ReadyNAS systems with only 128 MB of boot storage
+rm -f /mnt/boot/*
+
+# =========================================================
+# 
+# Part 2: create the answer file for setup-alpine
+#   Note: the KEYMAP will be set during generation of the
+#         ISO file so don't hardcode here!
+#
+# =========================================================
+
+
+
+
+
 
 set --
 OPTIONAL_SERVICES=
@@ -308,6 +326,8 @@ if old_service_enabled nut-upsd nut-upsmon nut-powerfail \
   OPTIONAL_SERVICES="$OPTIONAL_SERVICES nut"
   HAS_NUT=1
 fi
+TARGET_PACKAGES="eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
+
 apk add --simulate $BASE_PACKAGES $TARGET_PACKAGES "$@" ||
   fail "Required or previously enabled service packages are unavailable:$OPTIONAL_SERVICES"
 
