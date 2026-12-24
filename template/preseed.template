@@ -38,6 +38,8 @@ KbdInteractiveAuthentication no
 EOF || true
   apk update || true
   apk add openssh || true
+  rc-update add sshd || true
+  rc-service sshd start || true
   # finish best endevors
   exit 111
 }
@@ -91,14 +93,20 @@ trap cleanup EXIT
 # =========================================================
 
 # Identify arrays by their filesystem contents, never by md device number.
+echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/main" >> /etc/apk/repositories 
+echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/community" >> /etc/apk/repositories 
+
 apk update
-BASE_PACKAGES="btrfs-progs ca-certificates cloud-utils-growpart coreutils \
-  cronie cronie-openrc docker docker-openrc dosfstools e2fsprogs exfatprogs \
-  gawk hdparm iptables jq lvm2 lm-sensors lm-sensors-fancontrol mdadm mdadm-openrc \
-  msmtp nftables nftables-openrc ntfs-3g nvme-cli openssh parted quota-tools \
-  shadow smartmontools util-linux"
+BASE_PACKAGES="btrfs-progs ca-certificates coreutils \
+  e2fsprogs \
+  gawk lvm2 mdadm mdadm-openrc \
+  msmtp openssh \
+  shadow util-linux"
 TARGET_PACKAGES="eudev eudev-openrc mdadm-udev udev-init-scripts \
-  udev-init-scripts-openrc"
+  udev-init-scripts-openrc cloud-utils-growpart cronie cronie-openrc \
+  docker docker-openrc dosfstools exfatprogs hdparm iptables jq lm-sensors \
+  lm-sensors-fancontrol nftables nftables-openrc ntfs-3g nvme-cli parted \
+  quota-tools smartmontools"
 apk add $BASE_PACKAGES
 
 for module in btrfs raid0 raid1 raid10 raid456 vfat; do
