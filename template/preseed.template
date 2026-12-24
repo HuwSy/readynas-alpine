@@ -31,32 +31,42 @@ fi
 
 MIGRATION_LOG=/tmp/rnx-alpine-migration.log
 
-# Start logging immediately. All subsequent stdout and stderr, including
-# command output, goes directly into the live log for ssh recovery.
 umask 077
 : > "$MIGRATION_LOG" || exit 1
 exec >> "$MIGRATION_LOG" 2>&1
 
-# on fail drop out and try to give sshd
+# Emergency recovery handler
+emergency() {
+    rc=$1
 
-fail() {
-  message="ERROR: $*"
-  
-  # try to get live sshd to start and be accessible by default rc
-  cat > "/etc/ssh/sshd_config" <<'EOF'
+    echo "ERROR: Migration failed (exit code $rc)"
+
+    # Prevent recursive EXIT handling
+    trap - EXIT
+
+    # Attempt to restore SSH access
+    cat > /etc/ssh/sshd_config <<'EOF' || true
 PasswordAuthentication yes
 PermitRootLogin yes
 KbdInteractiveAuthentication no
-EOF || true
-  apk update || true
-  apk add openssh || true
-  rc-update add sshd default || true
-  rc-service sshd start || true
-  
-  exit 111
+EOF
+
+    apk update || true
+    apk add openssh || true
+    rc-update add sshd default || true
+    rc-service sshd start || true
+
+    exit "$rc"
 }
 
-trap fail EXIT
+fail() {
+    echo "ERROR: $*"
+    trap - EXIT
+    emergency 111
+}
+
+# Only invoke recovery when exiting unsuccessfully
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then emergency "$rc"; fi' EXIT
 
 # =========================================================
 # 
@@ -166,7 +176,7 @@ for DS in ${DATAFS}; do
     fi
   else
     # collect the non-OS volumes here
-    ADDMNT="${ADDMNT}${DS};"
+    ADDMNT="${ADDMNT}${DS}"
   fi
   umount /tmp_btrfs
 done
@@ -203,10 +213,19 @@ if test -z "${USBDISK}"; then
 fi
 
 # Ensure UUIDs can be retreived, even if the format causes a change the disks should be functional
-OSUUID=`blkid | grep "\"${OSVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  || fail "OS UUID Fail"
-APPUUID=`blkid | grep "\"${APPVOL}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-  || fail "APP UUID Fail"
+get_uuid() {
+    label=$1
+    uuid=$(blkid -s UUID -o value -L "$label") ||
+        return 1
+    [ -n "$uuid" ] || return 1
+    printf 'UUID="%s"\n' "$uuid"
+}
+
+OSUUID=$(get_uuid "$OSVOL") ||
+    fail "Unable to retrieve OS UUID"
+
+APPUUID=$(get_uuid "$APPVOL") ||
+    fail "Unable to retrieve APP UUID"
 
 # last outputs before any destruction
 echo "boot:${USBDISK}"
@@ -248,7 +267,9 @@ fi
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
   # only backup readynas once
   dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1
-  tar cf - . -C /mnt/boot | tar -C /tmp/tmp_data/rnos.bak -xf -
+  tar -C /mnt/boot -cf - . |
+    tar -C /tmp/tmp_data/rnos.bak -xf - ||
+    fail "Unable to back up existing boot partition"
   # keep copy local incase of serial recovery needed
   cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/
   sync
@@ -392,12 +413,12 @@ setup-alpine -e -f /root/answers
 
 # --------------------------------------------------------
 # Tweak /etc/issue, clear /etc/motd
-cat - >/etc/issue <<-__EOF__
+cat - >/mnt/etc/issue <<-__EOF__
 
 Terminal ready on \l.
 
 __EOF__
-> /etc/motd
+> /mnt/etc/motd
 
 # =========================================================
 # 
@@ -405,7 +426,7 @@ __EOF__
 #
 # =========================================================
 
-# set the root password
+# set the root password hardcoded as its headless install so must be set on 1st login
 echo "root:password" | chpasswd
 sync
 
@@ -454,14 +475,10 @@ fi
 # sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
 # find active interfaces
 CUPSALLOW=
-ETHS="`ifconfig | grep Ethernet | awk '{ print $1 }'`"
-ETHS=${ETHS//:}
+ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' | tr -d ':')
 for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
-  # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
-  # for IPAD in ${IPADDRS}; do
-  #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
-  # done
+  CUPSALLOW="${CUPSALLOW}
+Allow @IF(${ETH})"
 done
 
 # Note: use '#' as separator since CUPSALLOW contains '/'
@@ -470,7 +487,7 @@ adduser root lpadmin
 # setup but not running by default
 # rc-update add cupsd default
 
-# force ssh running
+# force ssh running before install so its copied over
 rc-update add ssh default
 
 # make damn sure we run on first boot after alpine install
@@ -505,11 +522,13 @@ echo "${APPUUID}   /home.old   btrfs   rw,relatime,space_cache,subvol=/home    0
 
 # --------------------------------------------------------
 # mount the boot disk
-USBUUID=`blkid | grep "^/dev/${USBDISK}1" | awk '{ match($0, /UUID="[A-Fa-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-if test -z "${USBUUID}"; then
-  echo "Oops, there's no UUID for /dev/${USBDISK}1"
-  exit 111
-fi
+USBUUID=$(blkid -s UUID -o value "/dev/${USBDISK}1") ||
+    fail "Unable to retrieve USB UUID"
+
+[ -n "$USBUUID" ] ||
+    fail "USB partition has no UUID"
+
+USBUUID="UUID=\"$USBUUID\""
 echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
