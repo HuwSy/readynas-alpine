@@ -1,8 +1,15 @@
 #!/bin/sh
 set -e
 
+# Remove the one-shot conversion hook on first boot. Account migration is
+# performed from the mounted root array; data ownership is unchanged.
+if test -f /boot/.readynas_converted; then
+  rc-update del local boot
+  rm -f /boot/.readynas_converted /etc/local.d/preseed.start
+  exit 0
+fi
+
 MIGRATION_LOG=/tmp/rnx-alpine-migration.log
-MIGRATION_FAILURE_LOGGED=0
 
 # Keep the previous boot's log for diagnostics.
 if test -f "$MIGRATION_LOG" && test ! -L "$MIGRATION_LOG"; then
@@ -23,7 +30,15 @@ fail() {
   message="ERROR: $*"
   log "$message"
   logger -t rnx-alpine "$message" 2>/dev/null || :
-  MIGRATION_FAILURE_LOGGED=1
+  # try to get live sshd to start and be accessible by default rc
+  cat >> "/etc/ssh/sshd_config" <<'EOF'
+PasswordAuthentication yes
+PermitRootLogin yes
+KbdInteractiveAuthentication no
+EOF || true
+  apk update || true
+  apk add openssh || true
+  # finish best endevors
   exit 111
 }
 
@@ -35,92 +50,16 @@ log "Shell: $0"
 log "Hostname: $(hostname 2>/dev/null || echo unknown)"
 log "================================================="
 
-write_nftables_config() {
-  target=$1
-  test ! -L "$target" ||
-    fail "Refusing to overwrite symlinked firewall config: $target"
-  if test -e "$target" && ! test -f "$target"; then
-    fail "Firewall config path is not a regular file: $target"
+cleanup() {
+  status=$?
+  trap - EXIT
+  if test "$status" -ne 0 && test ! -L "$MIGRATION_LOG"; then
+    message="ERROR: Migration stopped unexpectedly with status $status"
+    printf '%s\n' "$message" >&2
+    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
+      >> "$MIGRATION_LOG" || :
+    logger -t rnx-alpine "$message" 2>/dev/null || :
   fi
-  cat > "$target" <<'EOF'
-#!/usr/sbin/nft -f
-table inet rnx_filter {
-  chain input {
-    type filter hook input priority filter; policy drop;
-    iifname "lo" accept
-    ct state established,related accept
-    ct state invalid drop
-    ip protocol icmp accept
-    meta l4proto ipv6-icmp accept
-    udp sport 67 udp dport 68 accept
-    udp sport 547 udp dport 546 accept
-    tcp dport 22 accept
-  }
-  chain forward {
-    type filter hook forward priority filter; policy accept;
-  }
-  chain output {
-    type filter hook output priority filter; policy accept;
-  }
-}
-EOF
-}
-
-configure_password_ssh() {
-  target=$1
-  test ! -L "$target" || fail "Refusing to overwrite symlinked SSH config: $target"
-  test -f "$target" || echo "" >> "$target" || fail "Refusing to overwrite SSH config: $target"
-  sed -i \
-    -e '/^[[:space:]]*PasswordAuthentication[[:space:]]/d' \
-    -e '/^[[:space:]]*PermitRootLogin[[:space:]]/d' \
-    -e '/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]/d' \
-    "$target" ||
-    fail "Could not update SSH authentication policy in $target"
-  cat >> "$target" <<'EOF'
-PasswordAuthentication yes
-PermitRootLogin yes
-KbdInteractiveAuthentication no
-EOF
-}
-
-set_initial_passwords() {
-  printf 'root:root\nadmin:root\n' | chpasswd ||
-    fail "Could not set the initial local account passwords"
-}
-
-prepare_live_recovery_access() {
-  log "Checking live recovery SSH configuration"
-
-  # Root password is best effort.
-  if command -v chpasswd >/dev/null 2>&1; then
-    if printf 'root:root\n' | chpasswd; then
-      log "Root recovery password configured"
-    else
-      log "WARNING: Could not configure root recovery password"
-    fi
-  else
-    log "WARNING: chpasswd unavailable"
-  fi
-
-  # Configure SSH only if OpenSSH is available.
-  # Never start sshd here.
-  if command -v sshd >/dev/null 2>&1 &&
-     test -f /etc/ssh/sshd_config; then
-
-    if configure_password_ssh /etc/ssh/sshd_config; then
-      log "Live SSH configuration updated"
-    else
-      log "WARNING: Could not configure live SSH"
-    fi
-  else
-    log "WARNING: OpenSSH is not available in the live environment"
-  fi
-
-  log "Live recovery preparation complete"
-  log "No SSH service start requested"
-}
-
-protect_md_arrays() {
   for check_mount in /tmp/rnx-root-check /tmp/rnx-data-check; do
     if awk -v mountpoint="$check_mount" '$2 == mountpoint { found=1 } END { exit !found }' \
       /proc/mounts; then
@@ -138,35 +77,11 @@ protect_md_arrays() {
     blockdev --setro "$device" ||
       echo "ERROR: could not set $device read-only" >&2
   done
-}
-
-cleanup_conversion() {
-  status=$?
-  trap - EXIT
-  if test "$status" -ne 0 && test "$MIGRATION_FAILURE_LOGGED" = 0 &&
-     test ! -L "$MIGRATION_LOG"; then
-    message="ERROR: Migration stopped unexpectedly with status $status"
-    printf '%s\n' "$message" >&2
-    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$message" \
-      >> "$MIGRATION_LOG" || :
-    logger -t rnx-alpine "$message" 2>/dev/null || :
-  fi
-  protect_md_arrays
   exit "$status"
 }
 
-# Remove the one-shot conversion hook on first boot. Account migration is
-# performed from the mounted root array; data ownership is unchanged.
-if test -f /boot/.readynas_converted; then
-  rc-update del local boot
-  rm -f /boot/.readynas_converted /etc/local.d/preseed.start
-  exit 0
-fi
-
 ROOT_WRITABLE=0
-trap cleanup_conversion EXIT
-
-prepare_live_recovery_access
+trap cleanup EXIT
 
 # =========================================================
 # 
@@ -562,7 +477,8 @@ sed 's/^DISKOPTS=.*/DISKOPTS=none/' /root/answers > /root/answers.setup
 # receives the deliberately fixed first-install credentials below.
 setup-alpine -e -f /root/answers.setup </dev/null ||
   fail "Alpine configuration failed; the internal root array has not been formatted"
-set_initial_passwords
+printf 'root:root\nadmin:root\n' | chpasswd ||
+  fail "Could not set the initial local account passwords"
 rm -f /root/answers.setup
 
 ensure_import_group() {
@@ -905,14 +821,12 @@ __EOF__
 #
 # =========================================================
 
-configure_password_ssh /etc/ssh/sshd_config
-
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<EOF
 {"data-root":"/apps/docker"}
 EOF
 
-write_nftables_config /etc/nftables.nft
+ /etc/nftables.nft
 
 rc-update add cronie default
 rc-update add nas-fan-control default
@@ -1009,7 +923,16 @@ test -x /mnt/usr/bin/msmtp || fail "msmtp was not installed on the target"
 rm -f /mnt/usr/sbin/sendmail
 ln -s /usr/bin/msmtp /mnt/usr/sbin/sendmail ||
   fail "Could not configure msmtp as the sendmail-compatible relay"
-configure_password_ssh /mnt/etc/ssh/sshd_config
+sed -i \
+  -e '/^[[:space:]]*PasswordAuthentication[[:space:]]/d' \
+  -e '/^[[:space:]]*PermitRootLogin[[:space:]]/d' \
+  -e '/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]/d' \
+  "/mnt/etc/ssh/sshd_config" || fail "Could not configure sshd password authentication"
+cat >> "/mnt/etc/ssh/sshd_config" <<'EOF'
+PasswordAuthentication yes
+PermitRootLogin yes
+KbdInteractiveAuthentication no
+EOF || fail "Could not configure sshd password authentication"
 root_hash=$(awk -F: '$1 == "root" {print $2}' /mnt/etc/shadow)
 test -n "$root_hash" && test "$root_hash" != '!' &&
   test "$root_hash" != '*' ||
@@ -1168,7 +1091,28 @@ done
 
 # Install a known firewall policy after restoring service configs. It always
 # accepts SSH and does not open ports for optional services.
-write_nftables_config /mnt/etc/nftables.nft
+cat > "/mnt/etc/nftables.nft" <<'EOF'
+#!/usr/sbin/nft -f
+table inet rnx_filter {
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    ct state invalid drop
+    ip protocol icmp accept
+    meta l4proto ipv6-icmp accept
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+    tcp dport 22 accept
+  }
+  chain forward {
+    type filter hook forward priority filter; policy accept;
+  }
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}
+EOF
 
 ROOTUUID=$(blkid -s UUID -o value "$ROOT_DEVICE") ||
   fail "Could not read the new root filesystem UUID"
