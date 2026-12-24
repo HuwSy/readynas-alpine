@@ -102,34 +102,38 @@ DATAFS=
 DATADEV=
 DATACOUNT=0
 
+btrfs filesystem show --raw |
+awk '
+    /^Label:/ {
+        label = $2
+        gsub(/'\''/, "", label)
+        next
+    }
+    /^[[:space:]]*devid/ {
+        print label, $NF
+    }
+' > /tmp/btrfs-devices
+
 while read -r LABEL DEV; do
-  case $LABEL in
-    *root*)
-      ROOTFS=$LABEL
-      ROOTDEV=$DEV
-      ROOTCOUNT=$((ROOTCOUNT + 1))
-      ;;
-    *data*)
-      DATAFS=$LABEL
-      DATADEV=$DEV
-      DATACOUNT=$((DATACOUNT + 1))
-      ;;
-    *)
-      ;;
-  esac
-done <<EOF
-$(btrfs filesystem show |
-  awk '
-    /Label:/ {
-      label = $2
-      gsub(/\047/, "", label)
-      next
-    }
-    /path / {
-      print label, $NF
-    }
-  ')
-EOF
+    case "$LABEL" in
+        *root*)
+            if [ -z "$ROOTFS" ]; then
+                ROOTFS=$LABEL
+            fi
+            ROOTDEV=$DEV
+            ROOTCOUNT=$((ROOTCOUNT + 1))
+            ;;
+        *data*)
+            if [ -z "$DATAFS" ]; then
+                DATAFS=$LABEL
+            fi
+            DATADEV=$DEV
+            DATACOUNT=$((DATACOUNT + 1))
+            ;;
+    esac
+done < /tmp/btrfs-devices
+
+rm -f /tmp/btrfs-devices
 
 if [ "$ROOTCOUNT" -gt 1 ]; then
   fail "Too many roots for safe install"
@@ -200,19 +204,18 @@ fi
 
 # dont install if array degraded
 for sys_array in /sys/block/md*; do
-  test -r "$sys_array/md/degraded" || continue
+  [ -r "$sys_array/md/degraded" ] || continue
   device="/dev/${sys_array##*/}"
-  test -b "$device" || fail "Expected ReadyNAS array is missing: $device"
-  if mount | grep -q "^${device} "; then
-    fail "$device is already mounted; refusing to continue"
-  fi
-  degraded=$(cat "/sys/block/${device##*/}/md/degraded") ||
-    fail "Cannot read RAID health for $device"
-  test "$degraded" = 0 || fail "$device is degraded; refusing to install"
-  sync_action=$(cat "/sys/block/${device##*/}/md/sync_action") ||
-    fail "Cannot read RAID sync state for $device"
-  test "$sync_action" = idle ||
-    fail "$device is busy syncing/checking; refusing to install"
+  [ -b "$device" ] ||
+    fail "Expected RAID array missing: $device"
+  degraded=$(cat "$sys_array/md/degraded") ||
+    fail "Cannot read RAID health: $device"
+  [ "$degraded" = "0" ] ||
+    fail "$device is degraded"
+  sync_action=$(cat "$sys_array/md/sync_action") ||
+    fail "Cannot read RAID sync state: $device"
+  [ "$sync_action" = "idle" ] ||
+    fail "$device is currently syncing/checking"
 done
 
 # find the original ReadyNAS USB boot drive
