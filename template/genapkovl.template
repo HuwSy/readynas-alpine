@@ -93,9 +93,6 @@ rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
 
-# we want this during install
-rc_add nas-fan-control default
-
 # we want our preseed to run & have network while at it
 rc_add networking boot
 
@@ -690,13 +687,14 @@ rc_add local boot
 # we still need to add acpid, sshd, and the like and add the modules we need
 # seed environment wont need these
 # rc_add swap boot
+# rc_add mdadm-raid boot
 # rc_add acpid default
 # rc_add chronyd default
 # rc_add cronie default
 # rc_add samba default
 # rc_add docker default
 # rc_add nftables default
-# rc_add mdadm-raid boot
+# rc_add nas-fan-control default
 # rc_add mdadm default
 
 # we will inject this start up only on fail in local
