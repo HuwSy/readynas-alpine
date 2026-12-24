@@ -98,7 +98,7 @@ export PROFILENAME="rnos6"
 
 # apks to bake into the ISO
 APKS="avahi btrfs-progs ca-certificates cloud-utils-growpart coreutils cups cups-filters curl cronie cronie-openrc"
-APKS="${APKS} docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
+APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
 APKS="${APKS} lm-sensors lvm2"
 APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
 APKS="${APKS} nftables-openrc nvme-cli openssh parted proftpd quota-tools rsync samba sane sane-backends shadow"
