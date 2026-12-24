@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 
 # Headless install of Alpine 3.25 from the live environment into ReadyNAS
 
@@ -11,7 +12,7 @@ if test -f /boot/.readynas_converted; then
   rm -f /boot/.readynas_converted
 
   # fix some symlinks
-  ln -s /home /homes
+  ln -s /home /homes || true
 
   # finally delete ourselves
   rm -f /etc/local.d/preseed.start
