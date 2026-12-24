@@ -311,7 +311,7 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
 MEHOST=`cat /mnt/data/rnos.bak/etc/hostname`
 MEDOMAIN=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep search | awk '{ print $2 }'`
 if test -z "${MEDOMAIN}"; then
-  MEDOMAIN="localhost.localnet"
+  MEDOMAIN="localhost.local"
 fi
 MEDNSSRV=`cat /mnt/data/rnos.bak/etc/resolv.conf | grep nameserver | grep -v : | awk '{ print $2 }'`
 if test -z "${MEDNSSRV}"; then
@@ -324,7 +324,7 @@ fi
 
 # --------------------------------------------------------
 # now for detecting the network interfaces
-MEIFACEDFLT="auto lo
+INTERFACESOPTS="auto lo
 iface lo inet loopback
 
 "
@@ -335,34 +335,6 @@ iface ${IFACE} inet dhcp
 
 "
 done
-
-# - let's see whether we have a config first
-if test ! -f /mnt/data/rnos.bak/etc/network/interfaces; then
-  # most likely a DHCP setup
-  INTERFACESOPTS=${MEIFACEDFLT}
-else
-  # get the original from the ReadyNAS
-  RNIFACES=`cat /mnt/data/rnos.bak/etc/network/interfaces`
-  if test -z "${RNIFACES}"; then
-    # if empty run with the defaults
-    INTERFACESOPTS=${MEIFACEDFLT}
-  else
-    INTERFACESOPTS="auto lo
-iface lo inet loopback
-
-"
-    # find the configured interfaces
-    RNIFS=$(printf '%s\n' "$RNIFACES" | awk '/^iface/ { print $2 }')
-    for RNIF in ${RNIFS}; do
-      INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
-"
-    done
-    INTERFACESOPTS="${INTERFACESOPTS}
-
-${RNIFACES}
-"
-  fi
-fi
 
 # --------------------------------------------------------
 # create the answers file
@@ -388,14 +360,6 @@ __EOF__
 setup-alpine -e -f /root/answers ||
     fail "setup-alpine failed"
 
-# ==
-# Optional additional stuff here, like
-# - creating the original users defined on the ReadyNAS
-# - change the passwords
-# - set up SSH keys
-# - ...
-# ===
-
 # --------------------------------------------------------
 # Tweak /etc/issue, clear /etc/motd
 cat - >/mnt/etc/issue <<-__EOF__
@@ -418,6 +382,8 @@ sync
 # --------------------------------------------------------
 # source the ReadyNAS setup
 . /mnt/data/rnos.bak/etc/default/services
+
+# do this before install so its copied over
 
 if test "${NFS}" = "1"; then
   rc-update add nfs || true
@@ -455,24 +421,11 @@ else
   rc-update del avahi-daemon || true
 fi
 
-# let's start cups and have it listen on all ports
-# sed -i -e 's/^Listen localhost:631/Listen 631/g' /etc/cups/cupsd.conf
-# sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
-# find active interfaces
-CUPSALLOW=
-ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' | tr -d ':')
-for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}
-Allow @IF(${ETH})"
-done
-
-# Note: use '#' as separator since CUPSALLOW contains '/'
-sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
 adduser root lpadmin
-# setup but not running by default
-# rc-update add cupsd default
+# not running or configured by default
+rc-update del cupsd || true
 
-# force ssh running before install so its copied over
+# force ssh running
 rc-update add sshd default
 
 # make damn sure we run on first boot after alpine install
@@ -525,11 +478,7 @@ USBUUID="UUID=\"$USBUUID\""
 echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
-# Find other UUIDs
-ROOTUUID=`blkid | grep "\"${ROOTFS}\"" | awk '{ match($0, /UUID="[a-f0-9-]+"/, arr); if (arr[0] != "" ) print arr[0] }'`
-
 echo "/dev/cdrom    /media/cdrom    iso9660 noauto,ro     0   0" >> /mnt/etc/fstab
-# echo "/dev/usbdisk  /media/cdrom    vfat    noauto        0   0" >> /mnt/etc/fstab
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
