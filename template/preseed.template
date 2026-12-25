@@ -7,10 +7,6 @@ set -e
 # Check if we're on a freshly converted system
 
 if test -f /boot/.readynas_converted; then
-  # remove ReadyNAS conversion tools
-  rc-update del local boot
-  rm -f /boot/.readynas_converted
-
   # create users and update files
   while read line; do
     # get user name and id
@@ -78,6 +74,10 @@ if test -f /boot/.readynas_converted; then
 
   # change owner of /var/lib/rpcbind/*
   chown -R rpc:rpc /var/lib/rpcbind/.
+
+  # remove ReadyNAS conversion tools
+  rc-update del local boot
+  rm -f /boot/.readynas_converted
 
   # and update from package repository
   apk upgrade
