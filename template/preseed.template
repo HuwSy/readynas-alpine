@@ -159,10 +159,14 @@ awk '
     /^Label:/ {
         label = $2
         gsub(/'\''/, "", label)
-        next
     }
-    /^[[:space:]]*devid/ {
-        print label, $NF
+    /path / {
+        for (i = 1; i <= NF; i++) {
+            if ($i == "path") {
+                print label, $(i+1)
+                break
+            }
+        }
     }
 ' > /tmp/btrfs-devices
 
