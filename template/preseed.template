@@ -346,12 +346,12 @@ setup-alpine -e -f /root/answers ||
 
 # --------------------------------------------------------
 # Tweak /etc/issue, clear /etc/motd
-cat - >/mnt/etc/issue <<-__EOF__
+cat - >/etc/issue <<-__EOF__
 
 Terminal ready on \l.
 
 __EOF__
-> /mnt/etc/motd
+> /etc/motd
 
 # =========================================================
 # 
