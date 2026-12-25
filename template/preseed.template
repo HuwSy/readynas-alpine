@@ -628,7 +628,7 @@ if test -z "${SSHPW}"; then
 fi
 
 # specific to booted os
-apk --root /mnt add eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc nftables
+apk --root /mnt add eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc iptables docker
 
 # =========================================================
 # 
