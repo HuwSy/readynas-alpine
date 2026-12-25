@@ -313,6 +313,10 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || fail "Failed to backup services"
   cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
   cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
+  
+  cp /tmp/tmp_os/etc/rsyncd.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup rsyncd"
+  cp /tmp/tmp_os/etc/exports /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup exports"
+  cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup frontview"
 
   # best efforts local copy as the source to decide answers
   mkdir -p /tmp/tmp_settings
@@ -342,6 +346,12 @@ umount /tmp/tmp_data
 #         ISO file so don't hardcode here!
 #
 # =========================================================
+
+cp /tmp/tmp_settings/rsyncd.conf /etc/ || true
+cp /tmp/tmp_settings/exports /etc/ || true
+cp -r /tmp/tmp_settings/etc/frontview/samba /etc/ || true
+cp -r /tmp/tmp_settings/etc/frontview/proftpd /etc/ || true
+cp -r /tmp/tmp_settings/etc/frontview/snmp /etc/ || true
 
 # --------------------------------------------------------
 # let's do the easy stuff first
@@ -490,9 +500,24 @@ else
   rc-update del avahi-daemon || true
 fi
 
+# let's start cups and have it listen on all ports
+# sed -i -e 's/^Listen localhost:631/Listen 631/g' /etc/cups/cupsd.conf
+# sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
+# find active interfaces
+CUPSALLOW=
+ETHS="`ifconfig | grep Ethernet | awk '{ print $1 }'`"
+ETHS=${ETHS//:}
+for ETH in $ETHS; do
+  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
+  # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
+  # for IPAD in ${IPADDRS}; do
+  #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
+  # done
+done
+
+# Note: use '#' as separator since CUPSALLOW contains '/'
+sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
 adduser root lpadmin
-# not running or configured by default
-rc-update del cupsd || true
 
 # force ssh running
 rc-update add sshd default
