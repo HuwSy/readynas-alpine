@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 
-# Headless install of Alpine 3.25 from the live environment into ReadyNAS
+# Headless install of Alpine 3.25 from the booted live environment to ReadyNAS
 
 # --------------------------------------------------------
 # Check if we're on a freshly converted system
@@ -44,7 +44,7 @@ fail() {
     # Prevent recursive EXIT handling
     trap - EXIT
     
-    # Attempt to restore SSH access into the live environment to allow log reading
+    # Attempt to restore SSH access into this live environment to allow log reading under simple credentials
     cat > /etc/ssh/sshd_config <<'EOF' || true
 PasswordAuthentication yes
 PermitRootLogin yes
@@ -55,6 +55,7 @@ EOF
     apk add openssh || true
     rc-update add sshd default || true
     rc-service sshd start || true
+    echo "root:password" | chpasswd
 
     exit 111
 }
@@ -136,19 +137,13 @@ if [ "$DATACOUNT" -gt 1 ]; then
 fi
 
 if test -z "${ROOTFS}"; then
-  fail "No ReadyNAS OS root partition foubnd -> aborting!!"
+  fail "No ReadyNAS OS root partition found -> aborting!!"
 fi
 
 if test -z "${DATAFS}"; then
-  fail "No data volumes found -> you sure this is a ReadyNAS?"
+  fail "No data volume found -> you sure this is a ReadyNAS?"
 fi
 
-# !!!
-# If we have more than one data partition, on which one do we place the
-# OS stuff? For now we just use the first one we find that has a '.apps'
-# subvolume and thus has to be the first one created when installing the
-# ReadyNAS for the first time.
-# !!!
 OSVOL=
 APPVOL=
 LOGONLY=0
@@ -172,7 +167,7 @@ for DS in ${DATAFS}; do
   # - get the BTRFS subvolumes
   mount LABEL=${DS} /tmp_btrfs
   TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep '\.apps' || :)
-  # if we have a .apps subvol, this will be our OSVOL
+  # if we have a .apps subvol, this will be our APPVOL
   if test ! -z "${TSTVOL}"; then
     # remember the APP volume
     APPVOL=${DS}
@@ -189,7 +184,7 @@ if test -z "${OSVOL}"; then
   fail "Unable to find suitable volume for OS -> aborting"
 fi
 
-# by now we should have an OS volume
+# by now we should have an APP volume
 if test -z "${APPVOL}"; then
   fail "Unable to find suitable volume for APP -> aborting"
 fi
@@ -219,7 +214,7 @@ if test -z "${USBDISK}"; then
   fail "No USB boot disk found -> you sure this is a ReadyNAS?"
 fi
 
-# Ensure UUIDs can be retreived, even if the format causes a change the disks should be functional
+# Ensure UUIDs can be retreived, even if the format causes a change, to ensure the disks are functional
 get_uuid() {
     label=$1
     uuid=$(blkid -s UUID -o value -L "$label") ||
@@ -234,11 +229,14 @@ OSUUID=$(get_uuid "$OSVOL") ||
 APPUUID=$(get_uuid "$APPVOL") ||
     fail "Unable to retrieve APP UUID"
 
-# last outputs before any destruction
-echo "boot:${USBDISK}"
-echo "root:${ROOTFS}"
-echo "os:  ${OSVOL} ${OSUUID}"
-echo "app: ${APPVOL} ${APPUUID}"
+test -b "$ROOTDEV" ||
+  fail "Root device is not a valid block device: $ROOTDEV"
+
+# !!! HINT !!!
+# This is known root on my device but may not be correct for all and more just in case during testing
+if [ "$ROOTDEV" != "/dev/md0" ]; then
+  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
+fi
 
 # backup the existing boot before progressing
 mkdir -p /tmp/tmp_boot
@@ -255,11 +253,15 @@ mkdir -p /tmp/tmp_data/rnos.bak
 if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   mkdir -p /tmp/tmp_data/rnos.bak/etc/network /tmp/tmp_data/rnos.bak/etc/default
   # selecive backup of parts used later
-  cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/
-  cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/
-  cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/
-  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/
-  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/
+  cp /tmp/tmp_os/etc/hostname /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup host name"
+  cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup resolv"
+  cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
+  cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
+  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || fail "Failed to backup services"
+
+  # best efforts local copy as the source to decide answers
+  mkdir -p /tmp/tmp_settings
+  cp -r /tmp/tmp_data/rnos.bak/etc /tmp/tmp_settings/
 fi
 
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
@@ -270,48 +272,13 @@ if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
     tar -C /tmp/tmp_data/rnos.bak -xf - ||
     fail "Unable to back up existing boot partition"
   # keep copy local incase of serial recovery needed
-  cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/
+  cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/ || fail "Failed to retain local backup"
   sync
 fi
 
 umount /tmp/tmp_boot
 umount /tmp/tmp_os
 umount /tmp/tmp_data
-
-if test "$LOGONLY" = "1"; then
-  # log only mode so exit and remain in the live system ready for someone to analyse the tmp log enabling sshd etc
-  fail "Log-only test mode ended, no destructive progression"
-fi
-
-test -b "$ROOTDEV" ||
-  fail "Root device is not a valid block device: $ROOTDEV"
-
-# up to here we know we are a ReadyNAS and should have enough to start
-# potential destructive work like formatting os, installing etc
-
-if [ "$ROOTDEV" != "/dev/md0" ]; then
-  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
-fi
-
-mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
-  fail "Could not format the verified OS root array"
-mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
-  fail "Could not mount the new Btrfs root at /mnt"
-mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home.old
-mount "/dev/${USBDISK}1" /mnt/boot ||
-  fail "Cannot mount the internal USB boot partition at /mnt/boot"
-mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
-  fail "Cannot mount the data array read-only under /mnt/data"
-mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
-  fail "Cannot mount the apps array read-only under /mnt/apps"
-mount -t btrfs -o ro,nologreplay,subvol=/home "$DATADEV" /mnt/home.old ||
-  fail "Cannot mount the apps array read-only under /mnt/home.old"
-
-# delete old stuff to make some room otherwise we may run into
-# problems on ReadyNAS systems with only 128 MB of boot storage
-find /mnt/boot -mindepth 1 -maxdepth 1 \
-  ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
-  -exec rm -rf -- {} +
 
 # =========================================================
 # 
@@ -323,20 +290,20 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
 
 # --------------------------------------------------------
 # let's do the easy stuff first
-MEHOST=$(cat /mnt/data/rnos.bak/etc/hostname)
+MEHOST=$(cat /tmp/tmp_settings/hostname)
 MEDOMAIN=$(awk '$1 == "search" { print $2; exit }' \
-    /mnt/data/rnos.bak/etc/resolv.conf)
+    /tmp/tmp_settings/resolv.conf)
 if test -z "${MEDOMAIN}"; then
   MEDOMAIN="localhost.local"
 fi
 MEDNSSRV=$(awk '$1 == "nameserver" && $2 !~ /:/ {
     print $2
     exit
-}' /mnt/data/rnos.bak/etc/resolv.conf)
+}' /tmp/tmp_settings/resolv.conf)
 if test -z "${MEDNSSRV}"; then
   MEDNSSRV="9.9.9.9"
 fi
-METIMEZONE=$(cat /mnt/data/rnos.bak/etc/timezone)
+METIMEZONE=$(cat /tmp/tmp_settings/timezone)
 if test -z "${METIMEZONE}"; then
   METIMEZONE="UTC"
 fi
@@ -450,11 +417,43 @@ rc-update add sshd default
 # make damn sure we run on first boot after alpine install
 rc-update add local boot
 
+# last outputs before any destruction
+echo "boot:${USBDISK}"
+echo "root:${ROOTFS}"
+echo "os:  ${OSVOL} ${OSUUID}"
+echo "app: ${APPVOL} ${APPUUID}"
+
+if test "$LOGONLY" = "1"; then
+  # log only mode so exit and remain in the live system ready for someone to analyse the tmp log enabling sshd etc
+  fail "Log-only test mode ended, no destructive progression"
+fi
+
 # =========================================================
 # 
-# Part 4: finalize the disk setup
+# Part 4: finalize the disk setup with formatting, deleting etc before install
 #
 # =========================================================
+
+mkfs.btrfs -f -L alpine-root "$ROOTDEV" ||
+  fail "Could not format the verified OS root array"
+mount -t btrfs -o subvolid=5 "$ROOTDEV" /mnt ||
+  fail "Could not mount the new Btrfs root at /mnt"
+mkdir -p /mnt/data /mnt/boot /mnt/apps /mnt/home || fail "Cannot create mount point directories"
+mount "/dev/${USBDISK}1" /mnt/boot ||
+  fail "Cannot mount the internal USB boot partition at /mnt/boot"
+mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
+  fail "Cannot mount the data array read-only under /mnt/data"
+mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
+  fail "Cannot mount the apps array read-only under /mnt/apps"
+mount -t btrfs -o ro,nologreplay,subvol=/home "$DATADEV" /mnt/home ||
+  fail "Cannot mount the apps array read-only under /mnt/home"
+
+# delete old stuff to make some room otherwise we may run into
+# problems on ReadyNAS systems with only 128 MB of boot storage
+# keeping basic boot files currently incase they are needed for ReadyNAS recovery process
+find /mnt/boot -mindepth 1 -maxdepth 1 \
+  ! -name 'ldlinux.sys' ! -name 'syslinux.cfg' ! -name 'kernel' ! -name 'initrd.gz' \
+  -exec rm -rf -- {} +
 
 setup-disk -m sys /mnt ||
   fail "setup-disk failed"
