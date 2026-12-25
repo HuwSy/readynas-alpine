@@ -170,6 +170,10 @@ awk '
     }
 ' > /tmp/btrfs-devices
 
+if [ ! -s /tmp/btrfs-devices ]; then
+    fail "Btrfs device discovery returned no devices"
+fi
+
 while read -r LABEL DEV; do
     case "$LABEL" in
         *root*)
