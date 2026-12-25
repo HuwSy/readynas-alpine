@@ -21,7 +21,7 @@ if test -f /boot/.readynas_converted; then
     if test ${UID} -ge 98; then
       # found someone we're interested in
       echo "Checking user $UNAME"
-      AUSER=`grep ${UNAME} /etc/passwd`
+      AUSER=$(grep "^${UNAME}:" /etc/passwd || true)
       if test -z "${AUSER}"; then
         echo "User ${UNAME} doesn't exist -> creating"
         # get group name for RN user
@@ -53,7 +53,7 @@ if test -f /boot/.readynas_converted; then
           find /data -group ${UGID} -exec chown :${UGNAME} {} \;
         fi
         # group done, now for the user
-        find /data -user ${UGID} -exec chown ${UNAME}: {} \;
+        find /data -user ${UID} -exec chown ${UNAME}: {} \;
         # set the password for every user we created to 'password'
         echo "${UNAME}:password" | chpasswd
       else
@@ -317,12 +317,13 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/rsyncd.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup rsyncd"
   cp /tmp/tmp_os/etc/exports /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup exports"
   cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup frontview"
-
-  # best efforts local copy as the source to decide answers
-  mkdir -p /tmp/tmp_settings
-  cp -r /tmp/tmp_data/rnos.bak/etc /tmp/tmp_settings/
 fi
 
+# best efforts local copy as the source to decide answers
+mkdir -p /tmp/tmp_settings
+cp -a /tmp/tmp_data/rnos.bak/etc/. /tmp/tmp_settings/ ||
+  fail "Unable to restore settings to temporary directory"
+    
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
   # only backup readynas once
   dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1 ||
@@ -393,17 +394,16 @@ if test ! -f /tmp/tmp_settings/network/interfaces; then
   INTERFACESOPTS=${MEIFACEDFLT}
 else
   # get the original from the ReadyNAS
-  RNIFACES=`cat /tmp/tmp_settings/network/interfaces`
+  RNIFACES=$(cat /tmp/tmp_settings/network/interfaces)
   if test -z "${RNIFACES}"; then
-    # if empty run with the defaults
     INTERFACESOPTS=${MEIFACEDFLT}
   else
     INTERFACESOPTS="auto lo
 iface lo inet loopback
 
 "
-    # find the configured interfaces
-    RNIFS=`cat ${RNIFACES} | awk '/^iface/ { print $2 }'`
+    RNIFS=$(printf '%s\n' "$RNIFACES" |
+      awk '/^iface/ { print $2 }')
     for RNIF in ${RNIFS}; do
       INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
 "
@@ -516,8 +516,8 @@ for ETH in $ETHS; do
 done
 
 # Note: use '#' as separator since CUPSALLOW contains '/'
-sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf
-adduser root lpadmin
+sed -e "s#%CUPSALLOW%#${CUPSALLOW}#g" /etc/readynas/cups/cupsd.conf.template > /etc/cups/cupsd.conf || true
+adduser root lpadmin || true
 
 # force ssh running
 rc-update add sshd default
