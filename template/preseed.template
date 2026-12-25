@@ -47,7 +47,7 @@ if test -f /boot/.readynas_converted; then
             find /data -user ${UID} -exec chown ${UNAME}: {} \;
           else
             # yup, so new group and chown
-            addgroup ${UGNAME}
+            addgroup -g ${UGID} ${UGNAME}
             adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             find /data -group ${UGID} -exec chown :${UGNAME} {} \;
           fi
