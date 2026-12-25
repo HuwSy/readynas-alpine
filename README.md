@@ -84,7 +84,7 @@ it's done it will finish the conversion with a reboot. You then have an converte
 
 ## Building
 
-You want to tweak the converter you will need to roll your own ISO.
+If you want to use the converter you will need to roll your own ISO.
 
 ### Build requirements
 
