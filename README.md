@@ -30,6 +30,19 @@ Creates an ISO image for an automated installer that replaces ReadyNAS OS with
 
 ## Quick Start / Usage
 
+Follow the procedure to boot your ReadyNAS from that stick as
+outlined in [NETGEAR Support: How do I use the USB Recovery Tool on my ReadyNAS OS 6 storage system?](USBRecovery.md).
+
+If all goes well the ReadyNAS will boot from the USB stick, the converter will do its thing and when
+it's done it will finish the conversion with a reboot. You then have an converted ReadyNAS that
+
+- runs the latest stable [Alpine Linux](https://alpinelinux.org)
+- can be accessed via `ssh` using `root` as the username and `password` as password
+- has all the old data located in `/data`
+- has the user's home data from the ReadyNAS located in `/home`
+- has all the previously installed apps in `/apps` (but disabled!)
+- runs all the sharing services previously enabled on the ReadyNAS (samba, nfs, ftp, rsync)
+
 ### Things to note:
 
 1) **Installed apps are disabled**
