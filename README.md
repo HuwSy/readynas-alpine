@@ -82,21 +82,22 @@ You want to tweak the converter you will need to roll your own ISO.
   - at least 4 GB hard disk space (the more ... you got it by now, I guess)
   - SSD preferred but not required (it's your time after all)
   - working internet connection
-    
+
+- this will grant the `abuild` group passwordless unrestricted sudo on that build host, ideally virtual
+
+  - `qemu-img create -f qcow2 alpine.qcow2 16G`
+  - `qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm`
+  - `vncviewer 127.0.0.1:5900`
+  - `setup-alpine`
+  - `ssh root@localhost -p 2222`
+     
 - `git` installed on the Alpine Linux host
 
 ### Preparing for the build
 
 #### As user `root`
-1) Login to your Alpine box as user `root`, this will grant the `abuild` group passwordless unrestricted sudo
-     on that build host
+1) Login to your Alpine box as user `root`
    
-   - `qemu-img create -f qcow2 alpine.qcow2 16G`
-   - `qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm`
-   - `vncviewer 127.0.0.1:5900`
-   - `setup-alpine`
-   - `ssh root@localhost -p 2222`
-     
 1) clone this repo:
 
    `git clone https://github.com/RustyDust/readynas-alpine`
