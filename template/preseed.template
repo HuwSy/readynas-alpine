@@ -25,14 +25,18 @@ if test -f /boot/.readynas_converted; then
       if test -z "${AUSER}"; then
         echo "User ${UNAME} doesn't exist -> creating"
         # get group name for RN user
-        UGNAME=`grep ":${UGID}:" /data/rnos.bak/etc/group | awk -F: '{ print $1 }'`
+        UGNAME=$(awk -F: -v gid="$UGID" '$3 == gid {print $1; exit}' /data/rnos.bak/etc/group)
+        [ -n "$UGNAME" ] || {
+          echo "ERROR: No original group found for GID $UGID"
+          exit 111
+        }
         # check whether group already exists
-        GROUP=`grep "^${UGNAME}:" /etc/group`
+        GROUP=$(grep "^${UGNAME}:" /etc/group || true)
         if test -z "${GROUP}"; then
           # nope, need to create
           echo "Group ${UGNAME} doesn't exist -> creating"
           # check if we already have a group with gid UGID
-          GID=`grep ":${UGID}:" /etc/group`
+          GID=$(grep ":${UGID}:" /etc/group || true)
           if test -z "${GID}"; then
             # nope, so just use the UGID
             addgroup -g ${UGID} ${UGNAME}
@@ -317,20 +321,21 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/rsyncd.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup rsyncd"
   cp /tmp/tmp_os/etc/exports /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup exports"
   cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup frontview"
+  sync
 fi
 
 # best efforts local copy as the source to decide answers
 mkdir -p /tmp/tmp_settings
 cp -a /tmp/tmp_data/rnos.bak/etc/. /tmp/tmp_settings/ ||
   fail "Unable to restore settings to temporary directory"
-    
+
 if test ! -f /tmp/tmp_data/rnos.bak/readynas.mbr; then
-  # only backup readynas once
-  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1 ||
-    fail "Unable to back up existing MBR"
   tar -C /tmp/tmp_boot -cf - . |
     tar -C /tmp/tmp_data/rnos.bak -xf - ||
     fail "Unable to back up existing boot partition"
+  # only backup readynas once
+  dd if=/dev/${USBDISK} of=/tmp/tmp_data/rnos.bak/readynas.mbr bs=446 count=1 ||
+    fail "Unable to back up existing MBR"
   # keep copy local incase of serial recovery needed
   cp /tmp/tmp_data/rnos.bak/readynas.mbr /tmp/tmp_boot/ || fail "Failed to retain local backup"
   sync
@@ -350,9 +355,9 @@ umount /tmp/tmp_data
 
 cp /tmp/tmp_settings/rsyncd.conf /etc/ || true
 cp /tmp/tmp_settings/exports /etc/ || true
-cp -r /tmp/tmp_settings/etc/frontview/samba /etc/ || true
-cp -r /tmp/tmp_settings/etc/frontview/proftpd /etc/ || true
-cp -r /tmp/tmp_settings/etc/frontview/snmp /etc/ || true
+cp -r /tmp/tmp_settings/frontview/samba /etc/ || true
+cp -r /tmp/tmp_settings/frontview/proftpd /etc/ || true
+cp -r /tmp/tmp_settings/frontview/snmp /etc/ || true
 
 # --------------------------------------------------------
 # let's do the easy stuff first
@@ -505,7 +510,7 @@ fi
 # sed -i -e 's/^\(IdleExitTimeout.*\)/# \1/g' /etc/cups/cupsd.conf
 # find active interfaces
 CUPSALLOW=
-ETHS="`ifconfig | grep Ethernet | awk '{ print $1 }'`"
+ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' || true)
 ETHS=${ETHS//:}
 for ETH in $ETHS; do
   CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
@@ -616,7 +621,7 @@ sed -i -e "s/ quiet/ video=1024x768@60/g" /mnt/boot/extlinux.conf
 
 # --------------------------------------------------------
 # allow root login with password
-SSHPW=`grep "^PermitRootLogin yes" /mnt/etc/ssh/sshd_config`
+SSHPW=$(grep "^PermitRootLogin yes" /mnt/etc/ssh/sshd_config || true)
 if test -z "${SSHPW}"; then
   sed -i -e 's/\(#PermitRootLogin.*\)/\1\nPermitRootLogin yes/g' /mnt/etc/ssh/sshd_config
 fi
