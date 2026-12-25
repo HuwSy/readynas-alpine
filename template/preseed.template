@@ -154,9 +154,7 @@ mkdir -p /tmp_btrfs
 for DS in ${ROOTFS}; do
   # - get the BTRFS subvolumes, likely only 1 but should contain proc to ensure its the right one
   mount LABEL=${DS} /tmp_btrfs
-  TSTVOL=$(btrfs subvolume list /tmp_btrfs | grep ' proc' || :)
-  # if we have a root os subvol, this will be our OSVOL
-  if test ! -z "${TSTVOL}"; then
+  if [ -d /tmp_btrfs/proc ]; then
     # remember the OS volume
     OSVOL=${DS}
   fi
