@@ -705,7 +705,7 @@ rc_add cronie default
 # rc_add docker default
 # rc_add cups default
 # rc_add sane default
-rc_add nftables default
+# rc_add nftables default
 rc_add nas-fan-control default
 rc_add mdadm default
 rc_add sshd default
