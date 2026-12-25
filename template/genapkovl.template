@@ -392,7 +392,21 @@ SENSOR_MAX_TEMP_C=${SENSOR_MAX_TEMP_C:-90}
 LOCK=/run/nas-health-watch.lock
 
 mkdir "$LOCK" 2>/dev/null || exit 0
-trap 'rmdir "$LOCK"' EXIT
+
+shutdown_started=0
+
+on_exit() {
+  rc=$?
+  rmdir "$LOCK" 2>/dev/null || :
+
+  if [ "$rc" -ne 0 ] && [ "$shutdown_started" -eq 0 ]; then
+    shutdown_with_alert "Health-watch script exited unexpectedly (status $rc)"
+  fi
+
+  return "$rc"
+}
+
+trap on_exit EXIT
 
 shutdown_delay_seconds() {
   uptime_seconds=$(awk 'NR == 1 {print int($1)}' /proc/uptime 2>/dev/null) ||
@@ -414,6 +428,8 @@ shutdown_delay_seconds() {
 }
 
 shutdown_with_alert() {
+  shutdown_started=1
+
   delay=$(shutdown_delay_seconds)
   message="$1 (shutdown in ${delay}s)"
   logger -t nas-health-watch "$message"
