@@ -104,11 +104,11 @@ fail() {
     trap - EXIT
     
     # Attempt to restore SSH access into this live environment to allow log reading under simple credentials
-    cat > /etc/ssh/sshd_config <<'EOF' || true
+    cat > /etc/ssh/sshd_config <<'EOF'
 PasswordAuthentication yes
 PermitRootLogin yes
 KbdInteractiveAuthentication no
-EOF
+EOF || true
 
     apk update || true
     apk add openssh || true
