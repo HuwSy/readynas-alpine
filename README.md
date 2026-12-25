@@ -6,8 +6,8 @@
 Creates an ISO image for an automated installer that replaces ReadyNAS OS with 
 [Alpine Linux](https://alpinelinux.org) while at the same time
 - leaving the data intact
-- preserve all SMB shares
-- migrating user accounts over to alpine
+- preserve all SMB shares (may require starting)
+- migrating user accounts over to alpine (may change UID GID and passwords reset)
 
 > **Warning**
 > This is work in progress! Expect errors and problems! Notably your ReadyNAS
