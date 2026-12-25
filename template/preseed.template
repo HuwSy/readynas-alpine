@@ -39,21 +39,21 @@ if test -f /boot/.readynas_converted; then
           GID=$(grep ":${UGID}:" /etc/group || true)
           if test -z "${GID}"; then
             # nope, so just use the UGID
-            addgroup -g ${UGID} ${UGNAME}
+            addgroup -g ${UGID} ${UGNAME} 
             # and add the user
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             # no need to change the group since we already created
             # one with a matching GUID
             find /data -user ${UID} -exec chown ${UNAME}: {} \;
           else
             # yup, so new group and chown
             addgroup ${UGNAME}
-            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             find /data -group ${UGID} -exec chown :${UGNAME} {} \;
           fi
         else
           # get GID of existing alpine group
-          adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+          adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
           find /data -group ${UGID} -exec chown :${UGNAME} {} \;
         fi
         # group done, now for the user
@@ -511,9 +511,10 @@ fi
 # find active interfaces
 CUPSALLOW=
 ETHS=$(ifconfig | awk '/Ethernet/ { print $1 }' || true)
-ETHS=${ETHS//:}
+ETHS=$(printf '%s\n' "$ETHS" | tr -d ':')
 for ETH in $ETHS; do
-  CUPSALLOW="${CUPSALLOW}\n  Allow @IF(${ETH})"
+  CUPSALLOW="${CUPSALLOW}
+  Allow @IF(${ETH})"
   # IPADDRS="`ip a s $ETH | grep inet | grep -v 'scope link' | awk '{ print $2 }'`"
   # for IPAD in ${IPADDRS}; do
   #   CUPSALLOW="${CUPSALLOW}\n  Allow ${IPAD}"
