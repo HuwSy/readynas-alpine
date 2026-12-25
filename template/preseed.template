@@ -11,6 +11,61 @@ if test -f /boot/.readynas_converted; then
   rc-update del local boot
   rm -f /boot/.readynas_converted
 
+  # create users and update files
+  while read line; do
+    # get user name and id
+    UNAME=`echo ${line} | awk -F: '{ print $1 }'`
+    UID=`echo ${line} | awk -F: '{ print $3 }'`
+    UGID=`echo ${line} | awk -F: '{ print $4 }'`
+    UHOME=`echo ${line} | awk -F: '{ print $6 }'`
+    if test ${UID} -ge 98; then
+      # found someone we're interested in
+      echo "Checking user $UNAME"
+      AUSER=`grep ${UNAME} /etc/passwd`
+      if test -z "${AUSER}"; then
+        echo "User ${UNAME} doesn't exist -> creating"
+        # get group name for RN user
+        UGNAME=`grep ":${UGID}:" /data/rnos.bak/etc/group | awk -F: '{ print $1 }'`
+        # check whether group already exists
+        GROUP=`grep "^${UGNAME}:" /etc/group`
+        if test -z "${GROUP}"; then
+          # nope, need to create
+          echo "Group ${UGNAME} doesn't exist -> creating"
+          # check if we already have a group with gid UGID
+          GID=`grep ":${UGID}:" /etc/group`
+          if test -z "${GID}"; then
+            # nope, so just use the UGID
+            addgroup -g ${UGID} ${UGNAME}
+            # and add the user
+            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            # no need to change the group since we already created
+            # one with a matching GUID
+            find /data -user ${UID} -exec chown ${UNAME}: {} \;
+          else
+            # yup, so new group and chown
+            addgroup ${UGNAME}
+            adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+            find /data -group ${UGID} -exec chown :${UGNAME} {} \;
+          fi
+        else
+          # get GID of existing alpine group
+          adduser -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
+          find /data -group ${UGID} -exec chown :${UGNAME} {} \;
+        fi
+        # group done, now for the user
+        find /data -user ${UGID} -exec chown ${UNAME}: {} \;
+        # set the password for every user we created to 'password'
+        echo "${UNAME}:password" | chpasswd
+      else
+        echo "User ${UNAME} exist ... checking id and group"
+        AGID=`echo ${AUSER} | awk -F: '{ print $4 }'`
+        # change ownership of files/dirs in /data
+        find /data -user $UID -exec chown $UNAME: {} \;
+        find /data -group $UGID -exec chown :$AGID {} \;
+      fi
+    fi
+  done < /data/rnos.bak/etc/passwd
+
   # fix some symlinks
   ln -s /home /homes || true
 
@@ -256,6 +311,8 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
   cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
   cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || fail "Failed to backup services"
+  cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
+  cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
 
   # best efforts local copy as the source to decide answers
   mkdir -p /tmp/tmp_settings
@@ -308,23 +365,51 @@ fi
 
 # --------------------------------------------------------
 # now for detecting the network interfaces
-INTERFACESOPTS="auto lo
+MEIFACEDFLT="auto lo
 iface lo inet loopback
 
 "
 for IFACE in eth0 eth1; do
-    INTERFACESOPTS="${INTERFACESOPTS}
+    MEIFACEDFLT="${MEIFACEDFLT}
 auto ${IFACE}
 iface ${IFACE} inet dhcp
 
 "
 done
 
+# - let's see whether we have a config first
+if test ! -f /tmp/tmp_settings/network/interfaces; then
+  # most likely a DHCP setup
+  INTERFACESOPTS=${MEIFACEDFLT}
+else
+  # get the original from the ReadyNAS
+  RNIFACES=`cat /tmp/tmp_settings/network/interfaces`
+  if test -z "${RNIFACES}"; then
+    # if empty run with the defaults
+    INTERFACESOPTS=${MEIFACEDFLT}
+  else
+    INTERFACESOPTS="auto lo
+iface lo inet loopback
+
+"
+    # find the configured interfaces
+    RNIFS=`cat ${RNIFACES} | awk '/^iface/ { print $2 }'`
+    for RNIF in ${RNIFS}; do
+      INTERFACESOPTS="${INTERFACESOPTS}auto ${RNIF}
+"
+    done
+    INTERFACESOPTS="${INTERFACESOPTS}
+
+${RNIFACES}
+"
+  fi
+fi
+
 # --------------------------------------------------------
 # create the answers file
 cat - > /root/answers <<-__EOF__
 KEYMAPOPTS=none
-HOSTNAMEOPTS="-n NAS"
+HOSTNAMEOPTS="-n ${MEHOST}"
 DNSOPTS="-d ${MEDOMAIN} ${MEDNSSRV}"
 INTERFACESOPTS="${INTERFACESOPTS}"
 TIMEZONEOPTS="${METIMEZONE}"
@@ -365,7 +450,7 @@ sync
 
 # --------------------------------------------------------
 # source the ReadyNAS setup
-. /mnt/data/rnos.bak/etc/default/services
+. /tmp/tmp_settings/default/services
 
 # do this before install so its copied over
 
@@ -481,7 +566,7 @@ APPUUID="UUID=\"$APPUUID\""
 echo "${OSUUID}   /           btrfs   rw,relatime,space_cache,subvol=/        0 1" >  /mnt/etc/fstab
 echo "${APPUUID}   /data       btrfs   rw,relatime,space_cache,subvol=/        0 2" >> /mnt/etc/fstab
 echo "${APPUUID}   /apps       btrfs   rw,relatime,space_cache,subvol=/.apps   0 2" >> /mnt/etc/fstab
-echo "${APPUUID}   /home.old   btrfs   rw,relatime,space_cache,subvol=/home    0 2" >> /mnt/etc/fstab
+echo "${APPUUID}   /home       btrfs   rw,relatime,space_cache,subvol=/home    0 2" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
 # mount the boot disk
