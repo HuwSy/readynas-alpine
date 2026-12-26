@@ -103,6 +103,10 @@ fail() {
     # Prevent recursive EXIT handling
     trap - EXIT
     
+    apk update || true
+    apk add openssh nano || true
+    rc-service sshd stop || true
+    
     # Attempt to restore SSH access into this live environment to allow log reading under simple credentials
     cat > /etc/ssh/sshd_config <<'EOF' || true
 PasswordAuthentication yes
@@ -110,9 +114,6 @@ PermitRootLogin yes
 KbdInteractiveAuthentication no
 EOF
 
-    apk update || true
-    apk add openssh nano || true
-    rc-update add sshd default || true
     rc-service sshd start || true
     echo "root:password" | chpasswd
 
