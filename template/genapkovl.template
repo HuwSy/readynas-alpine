@@ -527,31 +527,6 @@ case "$event" in
 esac
 EOF
 
-makefile root:root 0750 "$tmp"/etc/local.d/btrfs-snapshot-all <<'EOF'
-#!/bin/sh
-set -eu
-
-DATA=/data
-SNAPSHOTS="$DATA/.rnx-snapshots"
-STAMP=$(date +%Y%m%d-%H%M%S)-$$
-DEST="$SNAPSHOTS/$STAMP"
-LIST=$(mktemp)
-trap 'rm -f "$LIST"' EXIT
-
-mountpoint -q "$DATA" || {
-  echo "$DATA is not mounted" >&2
-  exit 1
-}
-mkdir -p "$DEST"
-btrfs subvolume list "$DATA" |
-  sed -n 's/^.* path //p' > "$LIST"
-while IFS= read -r path; do
-  case "$path" in .rnx-snapshots|.rnx-snapshots/*) continue ;; esac
-  name=$(printf '%s' "$path" | sed 's#/#__#g')
-  btrfs subvolume snapshot -r "$DATA/$path" "$DEST/$name"
-done < "$LIST"
-EOF
-
 makefile root:root 0750 "$tmp"/usr/local/sbin/btrfs-snapshot <<'EOF'
 #!/bin/sh
 set -eu
@@ -563,36 +538,66 @@ fail() {
 
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 [ "$#" -eq 1 ] || fail "usage: btrfs-snapshot /data/<subvolume>"
+
 mountpoint -q /data || fail "/data is not mounted"
 
 source=$(realpath -e "$1") || fail "source path does not exist: $1"
+
 case "$source" in
-  /data/*) ;;
-  *) fail "source must be inside /data" ;;
+  /data|/data/*) ;;
+  *) fail "source must be /data or inside /data" ;;
 esac
+
 case "$source" in
   /data/.rnx-snapshots|/data/.rnx-snapshots/*)
-    fail "refusing to snapshot the snapshot directory" ;;
+    fail "refusing to snapshot the fallback snapshot directory"
+    ;;
 esac
+
 [ -d "$source" ] || fail "source is not a directory: $source"
-btrfs subvolume show "$source" >/dev/null ||
+
+btrfs subvolume show "$source" >/dev/null 2>&1 ||
   fail "source is not a Btrfs subvolume root: $source"
 
-SNAPSHOTS=/data/.rnx-snapshots
-[ ! -L "$SNAPSHOTS" ] || fail "refusing symlinked snapshot directory"
-if [ -e "$SNAPSHOTS" ] && [ ! -d "$SNAPSHOTS" ]; then
-  fail "snapshot path exists and is not a directory"
+# Prefer a Snapper-style .snapshots directory only if it is a subvolume.
+SNAPSHOTS="$source/.snapshots"
+
+if [ -L "$SNAPSHOTS" ]; then
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
 fi
-mkdir -p "$SNAPSHOTS"
+
+if [ ! -d "$SNAPSHOTS" ] ||
+   ! btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1; then
+  SNAPSHOTS=/data/.rnx-snapshots
+fi
+
+[ ! -L "$SNAPSHOTS" ] ||
+  fail "refusing symlinked snapshot directory: $SNAPSHOTS"
+
+if [ -e "$SNAPSHOTS" ] && [ ! -d "$SNAPSHOTS" ]; then
+  fail "snapshot path exists and is not a directory: $SNAPSHOTS"
+fi
+
+if [ "$SNAPSHOTS" = /data/.rnx-snapshots ]; then
+  if [ "$source" = /data ]; then
+    # The destination must be a separate subvolume, not an ordinary
+    # directory inside the source subvolume.
+    btrfs subvolume show "$SNAPSHOTS" >/dev/null 2>&1 ||
+      fail "$SNAPSHOTS must already exist as a separate Btrfs subvolume when source is /data"
+  else
+    # For a child source subvolume, this fallback is outside the source.
+    [ -d "$SNAPSHOTS" ] || mkdir "$SNAPSHOTS" ||
+      fail "could not create snapshot directory: $SNAPSHOTS"
+  fi
+fi
+
 STAMP=$(date +%Y%m%d-%H%M%S)-$$
-DEST_DIR="$SNAPSHOTS/$STAMP"
-mkdir "$DEST_DIR" || fail "could not create unique snapshot directory"
-DEST="$DEST_DIR/${source##*/}"
+DEST="$SNAPSHOTS/$STAMP-${source##*/}"
 
 if ! btrfs subvolume snapshot -r "$source" "$DEST"; then
-  rmdir "$DEST_DIR" 2>/dev/null || :
   fail "snapshot failed for $source"
 fi
+
 printf 'Created read-only snapshot: %s\n' "$DEST"
 EOF
 
@@ -630,7 +635,6 @@ if [ "$action" = remove ]; then
   exit 0
 fi
 
-[ -f /etc/alpine-release ] && [ -f /etc/apk/world ] || exit 0
 [ -b "$device" ] || exit 0
 udevadm info --query=property --name="$device" 2>/dev/null |
   grep -qx 'ID_BUS=usb' || exit 0
@@ -679,7 +683,7 @@ case "$fstype" in
   *) rmdir "$mount_dir" 2>/dev/null || :; exit 0 ;;
 esac
 if [ "$fstype" = vfat ] || [ "$fstype" = exfat ] || [ "$fstype" = ntfs ]; then
-  mount -t "$fstype" -o rw,nosuid,nodev,noexec,umask=077 "$device" "$mount_dir"
+  mount -t "$fstype" -o rw,nosuid,nodev,noexec "$device" "$mount_dir"
 else
   mount -t "$fstype" -o rw,nosuid,nodev,noexec "$device" "$mount_dir"
 fi || {
@@ -691,8 +695,6 @@ log "Mounted $device at $mount_dir"
 EOF
 
 makefile root:root 0600 "$tmp"/etc/crontabs/root <<'EOF'
-# Example scheduled snapshots (enable after choosing retention/space policy):
-# 15 2 * * * /etc/local.d/btrfs-snapshot-all
 * * * * * /etc/local.d/nas-health-watch
 EOF
 
