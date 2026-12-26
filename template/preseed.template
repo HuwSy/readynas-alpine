@@ -326,13 +326,18 @@ if test ! -d /tmp/tmp_data/rnos.bak/etc; then
   cp /tmp/tmp_os/etc/resolv.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup resolv"
   cp /tmp/tmp_os/etc/timezone /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup timezone"
   cp /tmp/tmp_os/etc/network/interfaces /tmp/tmp_data/rnos.bak/etc/network/ || fail "Failed to backup network"
-  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || fail "Failed to backup services"
   cp /tmp/tmp_os/etc/passwd /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup passwd"
   cp /tmp/tmp_os/etc/group /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup group"
   
   cp /tmp/tmp_os/etc/rsyncd.conf /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup rsyncd"
   cp /tmp/tmp_os/etc/exports /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup exports"
-  cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || fail "Failed to backup frontview"
+
+  # continue here if they fail as these are only present on some backup from and to routes
+  cp /tmp/tmp_os/etc/default/services /tmp/tmp_data/rnos.bak/etc/default/ || echo "Failed to backup services"
+  cp -r /tmp/tmp_os/etc/frontview /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup frontview"
+  cp -r /tmp/tmp_os/etc/samba /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup samba"
+  cp -r /tmp/tmp_os/etc/proftpd /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup proftpd"
+  cp -r /tmp/tmp_os/etc/snpm /tmp/tmp_data/rnos.bak/etc/ || echo "Failed to backup snmp"
   sync
 fi
 
@@ -365,6 +370,7 @@ umount /tmp/tmp_data
 #
 # =========================================================
 
+# restore settings best efforts
 cp /tmp/tmp_settings/rsyncd.conf /etc/ || true
 cp /tmp/tmp_settings/exports /etc/ || true
 cp -r /tmp/tmp_settings/frontview/samba /etc/ || true
