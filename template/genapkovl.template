@@ -693,7 +693,7 @@ EOF
 rc_add swap boot
 rc_add mdadm-raid boot
 rc_add acpid default
-rc_add cronie default
+rc_add crond default
 # rc_add samba default
 # rc_add docker default
 # rc_add cups default
