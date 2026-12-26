@@ -29,7 +29,8 @@ rc_add() {
 tmp="$(mktemp -d)"
 trap cleanup EXIT
 
-mkdir -p "$tmp"/etc
+mkdir -p "$tmp"/etc/apk "$tmp"/etc/conf.d "$tmp"/etc/crontabs "$tmp"/etc/docker "$tmp"/etc/init.d "$tmp"/etc/local.d "$tmp"/etc/msmtp "$tmp"/etc/network "$tmp"/etc/readynas/cups "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
+
 makefile root:root 0644 "$tmp"/etc/hostname <<EOF
 $HOSTNAME
 EOF
@@ -49,7 +50,6 @@ uas
 nvme
 EOF
 
-mkdir -p "$tmp"/etc/network
 makefile root:root 0644 "$tmp"/etc/network/interfaces <<EOF
 auto lo
 iface lo inet loopback
@@ -61,12 +61,10 @@ auto eth1
 iface eth1 inet dhcp
 EOF
 
-mkdir -p "$tmp"/etc/apk
 makefile root:root 0644 "$tmp"/etc/apk/world <<EOF
 alpine-base
 EOF
 
-mkdir -p "$tmp"/etc/local.d
 # =------------------------------------------------------------=
 # Hello preseed script, my new friend.
 # =------------------------------------------------------------=
@@ -77,7 +75,6 @@ chmod 0755 $tmp/etc/local.d/preseed.start
 
 # =------------------------------------------------------------=
 # some readynas helpers
-mkdir -p "$tmp"/etc/readynas/cups
 cp ${MEBUILDROOT}/../template/cupsd.conf.template "$tmp"/etc/readynas/cups
 
 rc_add devfs sysinit
@@ -95,10 +92,6 @@ rc_add syslog boot
 
 # we want our preseed to run & have network while at it
 rc_add networking boot
-
-mkdir -p "$tmp"/etc/crontabs "$tmp"/etc/local.d \
-  "$tmp"/etc/docker "$tmp"/etc/msmtp "$tmp"/etc/conf.d \
-  "$tmp"/etc/init.d "$tmp"/usr/local/sbin
 
 makefile root:root 0644 "$tmp"/etc/conf.d/nas-fan-control <<'EOF'
 SENSOR_DRIVER=auto
@@ -600,8 +593,6 @@ fi
 
 printf 'Created read-only snapshot: %s\n' "$DEST"
 EOF
-
-mkdir -p "$tmp"/etc/udev/rules.d "$tmp"/usr/local/sbin
 
 makefile root:root 0644 "$tmp"/etc/udev/rules.d/90-rnx-usb.rules <<'EOF'
 ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/rnx-usb-hotplug add %E{DEVNAME}"
