@@ -135,7 +135,7 @@ sed -i -r 's,#(.*/v.*/community),\1,' /etc/apk/repositories
 apk update
 
 # apks to bake into the live image
-apk add btrfs-progs coreutils dhcpcd dosfstools e2fsprogs exfatprogs gawk hdparm jq lvm2 lm-sensors-fancontrol mdadm mdadm-openrc nano openssh shadow smartmontools util-linux vim"
+apk add btrfs-progs coreutils dhcpcd gawk jq mdadm nano openssh shadow util-linux
 
 modprobe btrfs
 modprobe raid0
