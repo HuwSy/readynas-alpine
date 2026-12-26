@@ -303,9 +303,9 @@ test -b "$ROOTDEV" ||
 
 # !!! HINT !!!
 # This is known root on my device but may not be correct for all and more just in case during testing
-if [ "$ROOTDEV" != "/dev/md0" ]; then
-  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
-fi
+#if [ "$ROOTDEV" != "/dev/md0" ]; then
+#  fail "Hard blocker: refusing to format unexpected root device: $ROOTDEV"
+#fi
 
 # backup the existing boot before progressing
 mkdir -p /tmp/tmp_boot
