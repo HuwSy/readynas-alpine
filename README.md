@@ -6,8 +6,8 @@
 Creates an ISO image for an automated installer that replaces ReadyNAS OS with 
 [Alpine Linux](https://alpinelinux.org) while at the same time
 - leaving the data intact
-- preserve all SMB shares (may require starting)
-- migrating user accounts over to alpine (may change UID GID and passwords reset)
+- preserve all SMB/NFS/FTP shares
+- migrating user accounts over to alpine
 
 > **Warning**
 > This is work in progress! Expect errors and problems! Notably your ReadyNAS
@@ -17,7 +17,7 @@ Creates an ISO image for an automated installer that replaces ReadyNAS OS with
 > **Destructive reset and data-safety notice**
 > Every successful install formats the detected OS root array, including an
 > Alpine-to-Alpine run. Before formatting, the installer briefly enables writes
-> only on the data array to refresh verified service settings and boot-recovery
+> only on the data array backup select service settings and boot-recovery
 > files then returns it to read-only. A failed preflight/backup aborts before
 > root formatting. Keep an independent backup of irreplaceable data.
 
@@ -84,11 +84,11 @@ it's done it will finish the conversion with a reboot. You then have an converte
 
 ## Building
 
-If you want to use the converter you will need to roll your own ISO.
+If you want to use the converter you will need to roll your own ISO, no precompiled releases exist.
 
 ### Build requirements
 
-- working [Alpine Linux (Currently 3.25)](https://alpinelinux.org/downloads/) system (bare metal or virtual) with
+- working [Alpine Linux (Stable)](https://alpinelinux.org/downloads/) system (bare metal or virtual) with
   
   - at least 2 virtual CPUs (the more the better)
   - at least 2 GB of RAM (the more the better)
@@ -96,12 +96,13 @@ If you want to use the converter you will need to roll your own ISO.
   - SSD preferred but not required (it's your time after all)
   - working internet connection
 
-- this will grant the `abuild` group passwordless unrestricted sudo on that build host, ideally virtual
+- this will grant the `abuild` group passwordless unrestricted sudo on that build host, so ideally virtual
 
   - `qemu-img create -f qcow2 alpine.qcow2 16G`
   - `qemu-system-x86_64 -m 512 -nic user,hostfwd=tcp::2222-:22 -boot once=d -cdrom Downloads/alpine-standard-3.25.1-x86_64.iso -drive file=alpine.qcow2 -enable-kvm`
   - `vncviewer 127.0.0.1:5900`
   - `setup-alpine`
+  - ...
   - `ssh root@localhost -p 2222`
      
 - `git` installed on the Alpine Linux host
