@@ -482,8 +482,8 @@ echo "root:password" | chpasswd
 sync
 
 # --------------------------------------------------------
-# source the ReadyNAS setup
-. /tmp/tmp_settings/default/services
+# source the ReadyNAS setup, will not carry forward Alpine to Alpine so silent skip in that case
+. /tmp/tmp_settings/default/services || true
 
 # do this before install so its copied over
 
@@ -577,7 +577,7 @@ mount -t btrfs -o ro,nologreplay,subvolid=5 "$DATADEV" /mnt/data ||
   fail "Cannot mount the data array read-only under /mnt/data"
 mount -t btrfs -o ro,nologreplay,subvol=.apps "$DATADEV" /mnt/apps ||
   fail "Cannot mount the apps array read-only under /mnt/apps"
-mount -t btrfs -o ro,nologreplay,subvol=/home "$DATADEV" /mnt/home ||
+mount -t btrfs -o subvol=/home "$DATADEV" /mnt/home ||
   fail "Cannot mount the apps array read-only under /mnt/home"
 
 # delete old stuff to make some room otherwise we may run into
@@ -590,6 +590,7 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
 setup-disk -m sys /mnt ||
   fail "setup-disk failed"
 
+# Alpine now installs as UUID in extlinux and fstab so only failsafe fix extlinux
 # --------------------------------------------------------
 # Fix root= in /boot/extlinux.conf to use UUID instead
 # - run blkid to get UUID of $OSVOL
@@ -602,32 +603,9 @@ OSUUID="UUID=\"$OSUUID\""
 # kernel doesn't like quoted strings, fstab needs 'em ...
 OSTAB=$(printf '%s\n' "$OSUUID" | sed 's/"//g')
 echo "Found $OSTAB for new root partition"
-sed -i "s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
+sed -i "/root=UUID=[^ ]*/! s/root=[^ ]*/root=$OSTAB/" /mnt/boot/extlinux.conf
 
-APPUUID=$(blkid -s UUID -o value -L "$APPVOL") ||
-  fail "Unable to retrieve application filesystem UUID"
-[ -n "$APPUUID" ] ||
-  fail "Application filesystem has no UUID"
-APPUUID="UUID=\"$APPUUID\""
-
-# --------------------------------------------------------
-# Fix /etc/fstab for new system
-echo "${OSUUID}   /           btrfs   rw,relatime,space_cache,subvol=/        0 1" >  /mnt/etc/fstab
-echo "${APPUUID}   /data       btrfs   rw,relatime,space_cache,subvol=/        0 2" >> /mnt/etc/fstab
-echo "${APPUUID}   /apps       btrfs   rw,relatime,space_cache,subvol=/.apps   0 2" >> /mnt/etc/fstab
-echo "${APPUUID}   /home       btrfs   rw,relatime,space_cache,subvol=/home    0 2" >> /mnt/etc/fstab
-
-# --------------------------------------------------------
-# mount the boot disk
-USBUUID=$(blkid -s UUID -o value "/dev/${USBDISK}1") ||
-  fail "Unable to retrieve USB UUID"
-[ -n "$USBUUID" ] ||
-  fail "USB partition has no UUID"
-USBUUID="UUID=\"$USBUUID\""
-echo "${USBUUID}  /boot       vfat    rw,norelatime,noatime                   0 2" >> /mnt/etc/fstab
-
-# --------------------------------------------------------
-echo "/dev/cdrom    /media/cdrom    iso9660 noauto,ro     0   0" >> /mnt/etc/fstab
+# reduce disc needs
 echo "tmpfs         /tmp            tmpfs   nosuid,nodev  0   0" >> /mnt/etc/fstab
 
 # --------------------------------------------------------
@@ -646,7 +624,7 @@ if test -z "${SSHPW}"; then
 fi
 
 # apks to bake into the ISO
-APKS="avahi btrfs-progs ca-certificates cloud-utils-growpart coreutils cups cups-filters curl cronie cronie-openrc"
+APKS="avahi btrfs-progs ca-certificates coreutils cups cups-filters curl"
 APKS="${APKS} dhcpcd docker docker-openrc dosfstools e2fsprogs epson-inkjet-printer-escpr exfatprogs gawk hdparm iptables jq"
 APKS="${APKS} lm-sensors lvm2"
 APKS="${APKS} lm-sensors-fancontrol mc mdadm mdadm-openrc msmtp nano nftables net-snmp nfs-utils ntfs-3g"
@@ -655,6 +633,8 @@ APKS="${APKS} smartmontools util-linux vim"
 APKS="${APKS} eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
 
 # specific to booted os
+sed -i 's|^#http://cdn.alpinelinux.org/v3.25/community|http://cdn.alpinelinux.org/v3.25/community|' /mnt/etc/apk/repositories
+apk --root /mnt update
 apk --root /mnt add ${APKS}
 
 # =========================================================
@@ -666,7 +646,7 @@ apk --root /mnt add ${APKS}
 # unmount old file systems
 # !!! HINT !!!
 # comment to leave mounts intact for inspection
-# mount | awk '/\/mnt/ { print $3 }' | sort -r | xargs -I{} umount {}
+mount | awk '/\/mnt/ { print $3 }' | sort -r | xargs -I{} umount {}
 
 # This is the end, my friend
 sync
