@@ -43,7 +43,7 @@ if test -f /boot/.readynas_converted; then
             find /data -user ${UID} -exec chown ${UNAME}: {} \;
           else
             # yup, so new group and chown
-            addgroup -g ${UGID} ${UGNAME}
+            addgroup ${UGNAME}
             adduser -u ${UID} -h ${UHOME} -s /bin/sh -G ${UGNAME} -D ${UNAME}
             find /data -group ${UGID} -exec chown :${UGNAME} {} \;
           fi
@@ -655,7 +655,7 @@ APKS="${APKS} smartmontools util-linux vim"
 APKS="${APKS} eudev eudev-openrc mdadm-udev udev-init-scripts udev-init-scripts-openrc"
 
 # specific to booted os
-apk --root /mnt add "${APKS}"
+apk --root /mnt add ${APKS}
 
 # =========================================================
 # 
