@@ -675,7 +675,7 @@ find /mnt/boot -mindepth 1 -maxdepth 1 \
   -exec rm -rf -- {} +
 
 # add non root arrays to mdadm
-mdadm --examine --scan /dev/sda[2-9] >> /mnt/etc/mdadm.conf
+mdadm --examine --scan /dev/sd[a-g][2-9] >> /mnt/etc/mdadm.conf
 
 # make a raid1 only intramfs setup to be installed
 cp /etc/mkinitfs/features.d/raid.files /etc/mkinitfs/features.d/raid1only.files
