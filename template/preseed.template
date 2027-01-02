@@ -686,13 +686,16 @@ setup-disk -m sys /mnt ||
   fail "setup-disk failed"
 
 # increase logging on mdadm
+# only mount root os at init as alpine uses '--run' causing early raid start on apps/data arrays and rebuild spare every reboot
+# therefore purposly raid1 only at init and mdadm-raid to force stop start mount here
 sed -i \
   -e 's/--quiet/--verbose/g' \
-  -e '/mdadm --stop/s#$# >/var/log/mdadm-assemble.log 2>\&1#' \
-  -e '/mdadm --assemble/s#$# >>/var/log/mdadm-assemble.log 2>\&1#' \
+  -e '/mdadm --stop/s#$# >/var/mdadm-assemble.log 2>\&1#' \
+  -e '/mdadm --assemble/s#$# >>/var/mdadm-assemble.log 2>\&1#' \
+  -e '/mdadm --assemble/a\        mount -at noproc -O no_netdev >>/var/mdadm-assemble.log 2>&1' \
   -e 's|\[ -b "$i" \] && continue|[ -b "$i" ] \&\& [ "$(cat "/sys/block/${i##*/}/md/array_state" 2>/dev/null)" != "inactive" ] \&\& continue|' \
   -e 's|ebegin "Starting RAID devices"|ebegin "Starting/Restarting RAID devices"|' \
-  -e '/ebegin "Starting\/Restarting RAID devices"/a\        mdadm --stop --verbose $tostart >>/var/log/mdadm-assemble.log 2>&1' \
+  -e '/ebegin "Starting\/Restarting RAID devices"/a\        mdadm --stop --verbose $tostart >>/var/mdadm-assemble.log 2>&1' \
   /mnt/etc/init.d/mdadm-raid
 
 # Alpine now installs as UUID in extlinux and fstab so only failsafe fix extlinux
