@@ -691,6 +691,8 @@ sed -i \
   -e '/mdadm --stop/s#$# >/var/log/mdadm-assemble.log 2>\&1#' \
   -e '/mdadm --assemble/s#$# >>/var/log/mdadm-assemble.log 2>\&1#' \
   -e 's|\[ -b "$i" \] && continue|[ -b "$i" ] \&\& [ "$(cat "/sys/block/${i##*/}/md/array_state" 2>/dev/null)" != "inactive" ] \&\& continue|' \
+  -e 's|ebegin "Starting RAID devices"|ebegin "Starting/Restarting RAID devices"|' \
+  -e '/ebegin "Starting\/Restarting RAID devices"/a\        mdadm --stop --verbose $tostart >>/var/log/mdadm-assemble.log 2>&1' \
   /mnt/etc/init.d/mdadm-raid
 
 # Alpine now installs as UUID in extlinux and fstab so only failsafe fix extlinux
